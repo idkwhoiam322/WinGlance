@@ -58,9 +58,9 @@ use fullscreen::{
     resolve_target_persisted, window_is_fullscreen,
 };
 use morph::{
-    ENTRANCE_GROW, HoverExpand, HoverStep, HoverTick, MorphDirection, MorphProgress, TextImpact, TextTransform,
-    animation_duration, collapse_duration, ease_out_quint, frame_content_size, hover_engaged, hover_progress,
-    hover_step, lagged_collapse, lagged_expand, morph_duration, normalized_elapsed, reversal_seed, spring_collapse,
+    ENTRANCE_GROW, HoverExpand, HoverStep, HoverTick, MorphDirection, MorphProgress, animation_duration,
+    collapse_duration, ease_out_quint, frame_content_size, hover_engaged, hover_progress, hover_step, lagged_collapse,
+    lagged_expand, morph_duration, normalized_elapsed, reversal_seed, spring_collapse,
 };
 use render::{AURA_HALO_LOGICAL, ORBIT_PERIOD_SECS, pill_text_from_track, playback_state_for_track, render_layered};
 
@@ -116,11 +116,10 @@ const MORPH_LAG: f32 = 0.12;
 /// The whole-pill over-bounce of the hover expand: after the size spring
 /// passes its endpoint, the entire pill scales about its anchor past the
 /// final size and back (1 -> 1.05 -> 1), so the bounce reads as one 1:1 card
-/// settling instead of per-element overshoots. Only the expand uses it: the
-/// entrance's landing is the text-only impact (see `TextImpact`), and the
-/// collapse legs land on the critically damped spring, so neither rescales
-/// the frame. The amplitude is the first tuning knob if the bounce reads too
-/// weak or too wild.
+/// settling instead of per-element overshoots. Only the hover expand uses it:
+/// the entrance is a plain grow and the collapse legs land on the critically
+/// damped spring, so neither rescales the frame. The amplitude is the first
+/// tuning knob if the bounce reads too weak or too wild.
 const BOUNCE_OVER: f32 = 0.05;
 /// The expand spring's peak progress (ζ = 0.7, 2.8π, from rest): the
 /// bounce's excess is normalized against it, so the over-bounce peaks at
@@ -342,12 +341,6 @@ struct ChromeKey {
     /// row's is omitted for the strip pass — so the flip must rebuild, or
     /// the reused raster ghosts the old static text under the strip.
     scrolling: [bool; 4],
-    /// The title impact transform baked into this background, when the title
-    /// row is drawn statically. A scrolling title is composited in the
-    /// foreground pass and omitted from the background, so its transform is
-    /// deliberately not part of the key — that keeps the cached background
-    /// reusable across every impact frame.
-    text_transform: Option<(f32, f32)>,
 }
 
 /// The retained static-background raster produced by a `RenderLayer::Background`
@@ -641,15 +634,6 @@ struct OverlayState {
     /// The in-place content cross-fade, while one is in flight (see
     /// `ContentFade`).
     content_fade: Option<ContentFade>,
-    /// The title's landing impact, while one is in flight (see
-    /// `morph::TextImpact`). Text-only: it never changes the window geometry,
-    /// and it is cleared the moment its 280 ms timeline completes.
-    text_impact: Option<TextImpact>,
-    /// This frame's sampled impact transform, resolved once in `render()` so
-    /// the chrome-cache key and the title composite always agree on the exact
-    /// values. `None` at exact rest, which keeps the identity draw path
-    /// bit-exact.
-    text_transform: Option<TextTransform>,
     content: Option<MediaEvent>,
     /// True only for the overlay-local no-media status card. The backing
     /// `MediaEvent` is a private render sentinel and never enters the event
@@ -1519,8 +1503,6 @@ impl OverlayState {
             persistent_faded: false,
             persistent_collapse_on_dismiss: false,
             content_fade: None,
-            text_impact: None,
-            text_transform: None,
             last_frame_w: 0,
             last_frame_h: 0,
             last_upload_x: i32::MIN,
@@ -1649,9 +1631,6 @@ impl OverlayState {
         self.persistent_faded = false;
         self.persistent_collapse_on_dismiss = false;
         self.content_fade = None;
-        // The idle card is not a notification entrance: no landing impact.
-        self.text_impact = None;
-        self.text_transform = None;
         self.resolve_pill_text();
         self.reset_scroll();
         self.phase = Phase::Shown;
@@ -1691,16 +1670,6 @@ impl OverlayState {
             self.fonts = FontProvider::new(raw_dpi);
             self.reset_scroll();
             self.marquee_strips = [None, None, None, None];
-            // The impact's pixel offset is DPI-scaled, so a genuine display
-            // switch mid-impact would jump the text; drop it and let the next
-            // frame draw the title at rest in the new DPI. The initial build
-            // (dpi 0) is not a switch — no frame has sampled an offset yet —
-            // and dropping it there would silently cancel the first pill's
-            // landing.
-            if old_dpi != 0 {
-                self.text_impact = None;
-                self.text_transform = None;
-            }
             // Shrink DIB if it was allocated for a much larger DPI (e.g., 144→96 drag).
             // Compare against new bound *1.3 with hysteresis to avoid thrash on 96↔120
             // toggle (1.25x) while still shrinking after a 144→96 visit (1.5x).
@@ -1801,15 +1770,6 @@ impl OverlayState {
                 self.scroll[2].scrolling,
                 self.scroll[3].scrolling,
             ],
-            // The title is row 0 in every layout. A scrolling title is drawn
-            // in the foreground pass and omitted from the background, so its
-            // transform never contaminates the cache; a static title is baked
-            // in and the transform must key the raster.
-            text_transform: if self.scroll[0].scrolling {
-                None
-            } else {
-                self.text_transform.map(|t| (t.scale_y, t.dy))
-            },
         }
     }
 
@@ -1843,7 +1803,6 @@ impl OverlayState {
         let animating = !matches!(self.phase, Phase::Shown)
             || self.hover_expand.is_some()
             || self.content_fade.is_some()
-            || self.text_impact.is_some()
             || self.persistent_fade_active();
         // The comet alone no longer buys refresh-rate frames: a slow glow
         // reads just as smoothly at ~15 Hz, which cuts a playing pill's
@@ -2950,10 +2909,6 @@ impl OverlayState {
         {
             self.held_content = Some(event.clone());
         }
-        // Capture the displayed title before the swap: only a genuine text
-        // change on a fully-shown pill starts a landing impact. A state or
-        // artwork refresh of the same title must not retrigger it.
-        let previous_title = self.pill_text.as_ref().map(|pill| pill.title.clone());
         self.content_rev += 1;
         self.content = Some(event);
         self.publish_now_showing();
@@ -2962,19 +2917,6 @@ impl OverlayState {
             _ => None,
         };
         self.resolve_pill_text();
-        let title_changed = self.pill_text.as_ref().map(|pill| pill.title.as_str()) != previous_title.as_deref();
-        if title_changed
-            && matches!(self.phase, Phase::Shown)
-            && crate::winutil::animations_enabled()
-            && self.text_impact.is_none()
-            && self.pill_text.as_ref().is_some_and(|pill| !pill.title.is_empty())
-        {
-            // A repeat while an impact is already running deliberately
-            // inherits its current sample instead of restarting: a restart
-            // would snap the new text back to the approach height.
-            self.text_impact = Some(TextImpact::new(Instant::now()));
-            self.sync_anim_timer();
-        }
         self.reset_scroll();
         // Persistent-compact: a content refresh restores full opacity and
         // restarts the fade timer.
@@ -2993,10 +2935,6 @@ impl OverlayState {
         if matches!(self.phase, Phase::Collapsing(_)) {
             let now = Instant::now();
             self.phase = Phase::Expanding(now);
-            // The revived entrance lands like any other entrance: its
-            // whole-frame bounce is gone, so the text impact carries it.
-            self.text_impact = crate::winutil::animations_enabled().then(|| TextImpact::new(now));
-            self.text_transform = None;
             self.sync_anim_timer();
         }
         self.render();
@@ -3169,11 +3107,6 @@ impl OverlayState {
         } else {
             Phase::Light(now)
         };
-        // The entrance's landing is the title impact, not a whole-frame
-        // bounce (see `frame_content_size`). A light reveal has no entrance
-        // to land, and reduced-motion must stay still.
-        self.text_impact = (full_animation && crate::winutil::animations_enabled()).then(|| TextImpact::new(now));
-        self.text_transform = None;
         self.sync_anim_timer();
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
@@ -3400,10 +3333,8 @@ impl OverlayState {
         // ShowWindow calls; re-assert visibility and topmost z-order while a
         // pill should be up. While the pill is fully shown this is throttled
         // to 1 Hz — the window state cannot meaningfully change every 4 ms.
-        let animating = !matches!(self.phase, Phase::Shown)
-            || self.hover_expand.is_some()
-            || self.content_fade.is_some()
-            || self.text_impact.is_some();
+        let animating =
+            !matches!(self.phase, Phase::Shown) || self.hover_expand.is_some() || self.content_fade.is_some();
         if !matches!(self.phase, Phase::Hidden)
             && (animating || self.last_reassert.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)))
         {
@@ -3731,10 +3662,6 @@ impl OverlayState {
             && !matches!(&self.hover_expand, Some(m) if m.direction == MorphDirection::Collapse)
         {
             self.phase = Phase::Collapsing(now);
-            // The exit owns the motion from here: a landing impact would
-            // ride the shrinking pill and fight the collapse, so drop it and
-            // let the next frame draw the title at exact rest.
-            self.text_impact = None;
             // An in-flight hover *expand* leg loses to the dismiss: the pill
             // collapses from the plain compact shape instead of freezing at
             // whatever size the morph had reached (e.g. a queued update caps
@@ -3871,12 +3798,6 @@ impl OverlayState {
             .scroll
             .iter()
             .any(|line| line.scrolling && (line.offset as i32) != line.rendered_offset);
-        // Retire a finished impact before the gate. `animating` was sampled at
-        // the top of the tick with the impact still present, so this tick
-        // still paints the final rest frame; the next tick is static again.
-        if self.text_impact.as_ref().is_some_and(|impact| impact.is_done(now)) {
-            self.text_impact = None;
-        }
         if should_render_this_tick(
             layout_flipped,
             animating,
@@ -3918,15 +3839,6 @@ impl OverlayState {
         let raw_dpi = monitor_dpi(target.handle);
         self.refresh_fonts(raw_dpi);
         let dpi = raw_dpi as f32 / 96.0;
-        // One impact sample per frame, shared by the chrome-cache key and the
-        // title composite so the cached raster can never disagree with the
-        // pixels it is keyed for. Identity samples collapse to `None`, which
-        // keeps the rest draw path bit-exact.
-        self.text_transform = self
-            .text_impact
-            .as_ref()
-            .map(|impact| impact.sample(Instant::now(), dpi))
-            .filter(|transform| !transform.is_identity());
         let compact = self.layout == LayoutMode::Compact;
         // One morph per frame, resolved by construction: the hover leg and
         // the entrance/exit grow are mutually exclusive — the hover morph is
@@ -4431,10 +4343,6 @@ impl OverlayState {
         self.hover_expanded_once = false;
         self.hover_leave_at = None;
         self.content_fade = None;
-        // The impact belongs to the shown pill: the next show starts its own
-        // (or none), and the sampled transform must never survive a hide.
-        self.text_impact = None;
-        self.text_transform = None;
         // Deliberately keep `orbit_angle`: the comet resumes from its last
         // position when the sweep next comes alive (a fresh show, an un-fade,
         // or a resume after pause), instead of snapping back to zero. Only a
@@ -4722,9 +4630,6 @@ impl OverlayState {
         self.hover_expanded_once = false;
         self.hover_leave_at = None;
         self.content_fade = None;
-        // A preview is a light reveal, not a notification entrance.
-        self.text_impact = None;
-        self.text_transform = None;
         self.phase = Phase::Light(now);
         self.sync_anim_timer();
         unsafe {
@@ -5150,19 +5055,18 @@ mod tests {
     }
 
     use super::morph::{
-        EXPAND_SPRING, TEXT_IMPACT_DURATION, TextImpact, TextTransform, animation_duration_with, art_edge_gate,
-        art_tile_for_height, bounce_scale, compact_alpha, compact_metrics, compact_size, compact_title_viewport,
-        content_size, content_size_of, dim_color, expanded_alpha, lag_progress, morph_art_tile, morph_icon_pos,
-        morph_radius, morph_size, morph_symbol_pos, morph_title_band, row_unveil_alpha, shrink_art_tile_to_height,
-        spring_expand, square_art_tile,
+        EXPAND_SPRING, animation_duration_with, art_edge_gate, art_tile_for_height, bounce_scale, compact_alpha,
+        compact_metrics, compact_size, compact_title_viewport, content_size, content_size_of, dim_color,
+        expanded_alpha, lag_progress, morph_art_tile, morph_icon_pos, morph_radius, morph_size, morph_symbol_pos,
+        morph_title_band, row_unveil_alpha, shrink_art_tile_to_height, spring_expand, square_art_tile,
     };
     use super::render::{
         FILL_TINT_WEIGHT, RenderLayer, blend_frames, blit_packed_rows, circle_coverage, clear_frame_scratch,
-        clock_icon_coverage, composite_coverage_transformed, composite_glyphs, composite_marquee_strip, contrast_ratio,
-        draw_aura, draw_clock_icon_pixels, draw_comet, draw_compact_pill, draw_icon_scaled, draw_pixels,
-        draw_symbol_pixels, draw_text_line_pixels, draw_text_pixels, edge_fade_factor, muted_accent,
-        playback_state_for_track, round_rect_coverage, round_rect_coverage_fast, round_rect_coverage_supersampled,
-        rounded_triangle_coverage, scale_frame_about, shrink_frame_scratch, steady_art_w_for_content, tinted_fill,
+        clock_icon_coverage, composite_marquee_strip, contrast_ratio, draw_aura, draw_clock_icon_pixels, draw_comet,
+        draw_compact_pill, draw_icon_scaled, draw_pixels, draw_symbol_pixels, draw_text_line_pixels, draw_text_pixels,
+        edge_fade_factor, muted_accent, playback_state_for_track, round_rect_coverage, round_rect_coverage_fast,
+        round_rect_coverage_supersampled, rounded_triangle_coverage, scale_frame_about, shrink_frame_scratch,
+        steady_art_w_for_content, tinted_fill,
     };
     use crate::events::{ARTWORK_DECODE, PlaybackType};
     use std::ptr::null_mut;
@@ -11051,283 +10955,6 @@ mod tests {
     }
 
     #[test]
-    fn text_impact_starts_above_the_row_and_lands_exactly_at_rest() {
-        let start = Instant::now();
-        let impact = TextImpact::new(start);
-        let dpi = 1.5;
-        let first = impact.sample(start, dpi);
-        assert_eq!(first.scale_y, 1.0);
-        assert!(
-            (first.dy + 5.0 * dpi).abs() < 1e-4,
-            "the title must start above its row, got dy={}",
-            first.dy
-        );
-        assert!(!impact.is_done(start));
-        // The timeline ends at exact identity, not near it: a completed or
-        // disposed impact can never leave residual drift.
-        let end = start + TEXT_IMPACT_DURATION;
-        assert!(impact.is_done(end));
-        assert!(impact.sample(end, dpi).is_identity());
-        assert!(impact.sample(end + Duration::from_secs(1), dpi).is_identity());
-    }
-
-    #[test]
-    fn text_impact_phases_join_continuously_and_stay_bounded() {
-        let start = Instant::now();
-        let impact = TextImpact::new(start);
-        let at = |ms: f32| impact.sample(start + Duration::from_secs_f32(ms / 1000.0), 1.0);
-        // Approach, impact, rebound and settle are separate curves; each seam
-        // must join without a visible snap at any frame rate.
-        for seam in [90.0f32, 135.0, 210.0] {
-            let before = at(seam - 0.05);
-            let after = at(seam + 0.05);
-            assert!((before.scale_y - after.scale_y).abs() < 1e-3, "y seam at {seam}");
-            assert!((before.dy - after.dy).abs() < 2e-2, "dy seam at {seam}");
-        }
-        // The whole timeline stays inside the approved envelope: a small drop,
-        // a grounded squash, a small rebound — never large travel or a
-        // theatrical bounce.
-        for i in 0..=2800 {
-            let t = at(i as f32 / 10.0);
-            assert!(
-                (0.9..=1.06).contains(&t.scale_y),
-                "scale_y {} out of envelope at {} ms",
-                t.scale_y,
-                i as f32 / 10.0
-            );
-            assert!(
-                (-5.0..=0.0).contains(&t.dy),
-                "dy {} out of envelope at {} ms",
-                t.dy,
-                i as f32 / 10.0
-            );
-        }
-    }
-
-    #[test]
-    fn transformed_composite_identity_is_bit_exact_with_the_rest_composite() {
-        // A synthetic coverage raster: every channel equals the coverage, the
-        // same contract GDI writes into the scratch DIB. The identity
-        // transform must produce exactly the rest pixels, so the rest path
-        // (which keeps calling `composite_glyphs`) stays bit-exact.
-        let (sw, sh) = (6usize, 4usize);
-        let mut src = vec![0u8; sw * sh * 4];
-        for y in 0..sh {
-            for x in 0..sw {
-                let coverage = (40 + x * 30 + y * 10) as u8;
-                let p = (y * sw + x) * 4;
-                src[p] = coverage;
-                src[p + 1] = coverage;
-                src[p + 2] = coverage;
-                src[p + 3] = coverage;
-            }
-        }
-        let rect = RECT {
-            left: 4,
-            top: 5,
-            right: 10,
-            bottom: 9,
-        };
-        let color = [200u8, 120, 60, 220];
-        let (dw, dh) = (20usize, 16usize);
-        let mut rest = vec![0u8; dw * dh * 4];
-        composite_glyphs(
-            &mut rest,
-            dw,
-            rect.left,
-            rect.top,
-            src.as_mut_ptr().cast(),
-            sw,
-            sw,
-            sh,
-            color,
-        );
-        let mut transformed = vec![0u8; dw * dh * 4];
-        composite_coverage_transformed(
-            &mut transformed,
-            dw,
-            &rect,
-            &src,
-            sw * 4,
-            sw,
-            sh,
-            color,
-            TextTransform::IDENTITY,
-            None,
-            0.0,
-            0.0,
-        );
-        assert_eq!(transformed, rest, "identity must not touch a single pixel");
-    }
-
-    #[test]
-    fn transformed_composite_squashes_about_the_lower_edge_without_lateral_motion() {
-        // A solid 10x10 rest block. The impact peak is 8 % shorter, pivoting
-        // on the row's bottom edge: the block shrinks upward (grounded) and
-        // keeps its exact columns, so the text never shifts or widens
-        // sideways.
-        let (sw, sh) = (10usize, 10usize);
-        let src = vec![255u8; sw * sh * 4];
-        let rect = RECT {
-            left: 5,
-            top: 5,
-            right: 15,
-            bottom: 15,
-        };
-        let (dw, dh) = (24usize, 24usize);
-        let mut dest = vec![0u8; dw * dh * 4];
-        composite_coverage_transformed(
-            &mut dest,
-            dw,
-            &rect,
-            &src,
-            sw * 4,
-            sw,
-            sh,
-            [255, 255, 255, 255],
-            TextTransform { scale_y: 0.92, dy: 0.0 },
-            None,
-            0.0,
-            0.0,
-        );
-        let alpha = |x: usize, y: usize| dest[(y * dw + x) * 4 + 3];
-        // Vertically: the rest top row is no longer fully covered, the rest
-        // bottom row is still fully covered, and nothing spills below it.
-        assert_eq!(alpha(10, 4), 0, "nothing may spill above the compressed block");
-        assert!(alpha(10, 5) > 0 && alpha(10, 5) < 255, "the top edge must ramp");
-        assert_eq!(alpha(10, 6), 255, "the block must be solid below the ramp");
-        assert_eq!(alpha(10, 14), 255, "the bottom edge must stay pinned at rest");
-        assert_eq!(alpha(10, 15), 0, "nothing may spill below the pivot");
-        // Horizontally: the rest columns stay exactly as they were — no
-        // widening, no shift. This is the invariant that keeps the landing
-        // from jiggling left and right.
-        assert_eq!(alpha(3, 10), 0);
-        assert_eq!(alpha(4, 10), 0);
-        assert_eq!(alpha(5, 10), 255);
-        assert_eq!(alpha(14, 10), 255);
-        assert_eq!(alpha(15, 10), 0);
-        assert_eq!(alpha(16, 10), 0);
-        let (mut sum, mut weight) = (0.0f64, 0.0f64);
-        for y in 0..dh {
-            for x in 0..dw {
-                let a = alpha(x, y) as f64;
-                if a > 0.0 {
-                    sum += (x as f64 + 0.5) * a;
-                    weight += a;
-                }
-            }
-        }
-        assert!(
-            (sum / weight - 10.0).abs() < 1e-6,
-            "the impact must not bias the text left or right: centroid {}",
-            sum / weight
-        );
-    }
-
-    #[test]
-    fn chrome_key_tracks_the_title_transform_only_while_the_title_is_static() {
-        let mut state = OverlayState::new(Config::default(), EventQueue::default());
-        state.text_transform = Some(TextTransform {
-            scale_y: 0.92,
-            dy: -2.0,
-        });
-        let key = |state: &OverlayState| state.chrome_cache_key(320, 96, 96, 1.0, false, None);
-        let static_key = key(&state);
-        assert_eq!(
-            static_key.text_transform,
-            Some((0.92, -2.0)),
-            "a static title bakes its transform into the background"
-        );
-        // A different transform must invalidate the baked background...
-        state.text_transform = Some(TextTransform { scale_y: 0.95, dy: 0.0 });
-        assert_ne!(key(&state), static_key);
-        // ...but a scrolling title is composited in the foreground and omitted
-        // from the background, so its transform must NOT invalidate the cache.
-        state.scroll[0].scrolling = true;
-        let scrolling = key(&state);
-        assert_eq!(scrolling.text_transform, None);
-        state.text_transform = Some(TextTransform {
-            scale_y: 1.03,
-            dy: -3.5,
-        });
-        assert_eq!(key(&state), scrolling);
-    }
-
-    #[test]
-    fn completed_text_impact_is_retired_so_the_tick_goes_idle() {
-        let mut state = OverlayState::new(Config::default(), EventQueue::default());
-        state.phase = Phase::Shown;
-        state.content = Some(MediaEvent::TrackChanged(brave_track("Song")));
-        state.dismiss_at = Some(Instant::now() + Duration::from_secs(30));
-        state.test_cursor_over = Some(false);
-        // Still running: the impact survives the tick.
-        state.text_impact = Some(TextImpact::new(Instant::now()));
-        state.tick();
-        assert!(state.text_impact.is_some(), "an active impact must keep animating");
-        // Past its timeline: the tick retires it, so the next tick is static.
-        state.text_impact = Some(TextImpact::new(Instant::now() - TEXT_IMPACT_DURATION));
-        state.tick();
-        assert!(
-            state.text_impact.is_none(),
-            "a completed impact must not keep the frame clock busy"
-        );
-        assert!(state.text_transform.is_none(), "the rest state must be exact");
-    }
-
-    #[test]
-    fn title_change_lands_the_text_but_same_title_refreshes_do_not() {
-        // The trigger is intentionally suppressed under reduced motion; a
-        // machine with animations disabled cannot exercise it.
-        if !crate::winutil::animations_enabled() {
-            return;
-        }
-        let mut state = OverlayState::new(Config::default(), EventQueue::default());
-        state.phase = Phase::Shown;
-        state.content = Some(MediaEvent::TrackChanged(brave_track("Song A")));
-        state.pill_text = Some(pill_text("Song A", "Artist", "Brave"));
-        state.dismiss_at = Some(Instant::now() + Duration::from_secs(30));
-        state.test_cursor_over = Some(false);
-
-        state.update_content(
-            MediaEvent::TrackChanged(brave_track("Song B")),
-            Duration::from_millis(500),
-        );
-        assert!(
-            state.text_impact.is_some(),
-            "a genuine title change must land the new text"
-        );
-
-        // A repeat while the impact runs inherits the current sample: no
-        // restart (which would snap the text back to the approach height) and
-        // no second impact queued. An impact that is 10 ms from done proves
-        // inheritance: a restart would not be done 20 ms later.
-        state.text_impact = Some(TextImpact::new(
-            Instant::now() - TEXT_IMPACT_DURATION + Duration::from_millis(10),
-        ));
-        state.update_content(
-            MediaEvent::TrackChanged(brave_track("Song C")),
-            Duration::from_millis(500),
-        );
-        let inherited = state.text_impact.expect("the running impact must be inherited");
-        assert!(
-            inherited.is_done(Instant::now() + Duration::from_millis(20)),
-            "a retrigger must not restart the timeline"
-        );
-
-        // A same-title refresh (artwork arrival, dedup re-emit) must not
-        // retrigger the landing.
-        state.text_impact = None;
-        state.update_content(
-            MediaEvent::TrackChanged(brave_track("Song C")),
-            Duration::from_millis(500),
-        );
-        assert!(
-            state.text_impact.is_none(),
-            "a same-title refresh must not retrigger the landing"
-        );
-    }
-
-    #[test]
     fn morph_symbol_pos_lands_exactly_on_the_layout_positions_at_both_ends() {
         // The traveling symbol: the compact trailing chain at shape 0, the
         // expanded title row's right slot at shape 1, same size throughout.
@@ -11532,11 +11159,10 @@ mod tests {
     #[test]
     fn frame_content_size_rescales_only_the_hover_expand() {
         // The whole-pill over-bounce belongs to the hover expand alone. The
-        // entrance lands with the text-only impact, and both collapse legs —
-        // the hover return and the exit shrink — land on the critically
-        // damped spring, so their frames must never be rescaled: the
-        // finished compact bar must not squeeze narrower and back after it
-        // has already landed.
+        // entrance is a plain grow, and both collapse legs — the hover return
+        // and the exit shrink — land on the critically damped spring, so
+        // their frames must never be rescaled: the finished compact bar must
+        // not squeeze narrower and back after it has already landed.
         let config = Config::default();
         let content = MediaEvent::TrackChanged(TrackInfo {
             source_app: "youtube-music".into(),

@@ -210,15 +210,14 @@ pub(super) fn frame_content_size(
             }
         }
     };
-    // Only the expand's over-bounce scales the frame. The entrance's landing
-    // is the text impact (a text-only drop, squash and rebound), and a frame
-    // scale on top would double the impact and deform the artwork and glass.
-    // The collapse legs (the hover return and the exit shrink) land on the
-    // critically damped spring, which reaches compact monotonically: a frame
-    // scale there would squeeze the finished compact bar narrower and back
-    // after it has already landed, reading as a lateral wobble on a static
-    // pill. The entrance is the only expand leg with no hover morph, an
-    // active frame morph and no collapse phase.
+    // Only the expand's over-bounce scales the frame. The entrance is a plain
+    // grow with no landing motion, and a frame scale on top would deform the
+    // artwork and glass. The collapse legs (the hover return and the exit
+    // shrink) land on the critically damped spring, which reaches compact
+    // monotonically: a frame scale there would squeeze the finished compact
+    // bar narrower and back after it has already landed, reading as a lateral
+    // wobble on a static pill. The entrance is the only expand leg with no
+    // hover morph, an active frame morph and no collapse phase.
     let entrance = hover.is_none() && frame_morph.is_some() && !phase_collapsing;
     let scale_factor = if entrance || direction == MorphDirection::Collapse {
         1.0
@@ -245,114 +244,6 @@ pub(super) fn frame_content_size(
 pub(super) fn bounce_scale(progress: MorphProgress) -> f32 {
     let excess = ((progress.width - 1.0) / (EXPAND_SPRING_PEAK - 1.0)).clamp(0.0, 1.0);
     1.0 + BOUNCE_OVER * excess
-}
-
-/// Total duration of the title's landing impact: approach + impact +
-/// rebound + settle. One shot, time-based, and exactly rest at the end.
-pub(super) const TEXT_IMPACT_DURATION: Duration = Duration::from_millis(280);
-/// The approach: the text starts `TEXT_IMPACT_DROP` above its row and
-/// accelerates down into it.
-const TEXT_IMPACT_APPROACH_MS: f32 = 90.0;
-/// The impact: the row compresses vertically as it absorbs the landing.
-const TEXT_IMPACT_IMPACT_MS: f32 = 45.0;
-/// The rebound: decompression through rest into a small lift.
-const TEXT_IMPACT_REBOUND_MS: f32 = 75.0;
-/// The settle: the rebound peak eases back to exact identity.
-const TEXT_IMPACT_SETTLE_MS: f32 = 70.0;
-/// Logical-pixel drop of the approach and lift of the rebound.
-const TEXT_IMPACT_DROP: f32 = 5.0;
-const TEXT_IMPACT_LIFT: f32 = 3.5;
-/// Vertical scale at the end of the impact and at the rebound peak.
-const TEXT_IMPACT_SQUASH_Y: f32 = 0.92;
-const TEXT_IMPACT_REBOUND_Y: f32 = 1.03;
-
-/// One sample of the title's landing transform, applied about the title
-/// band's bottom edge. `dy` is in physical pixels, positive downward.
-/// The transform is vertical-only by construction — no horizontal scale and
-/// no horizontal offset — so the landing can never shift or widen the text
-/// sideways, and every frame keeps the rest raster's exact columns.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct TextTransform {
-    pub(super) scale_y: f32,
-    pub(super) dy: f32,
-}
-
-impl TextTransform {
-    pub(super) const IDENTITY: Self = Self { scale_y: 1.0, dy: 0.0 };
-
-    pub(super) fn is_identity(self) -> bool {
-        self.scale_y == 1.0 && self.dy == 0.0
-    }
-}
-
-/// The title's landing impact: a deterministic one-shot timeline started on
-/// the entrance and on a genuine title change while the pill is shown. The
-/// text approaches from above, compresses at the landing, rebounds, and
-/// settles to exact identity, so a disposed or cancelled impact can never
-/// leave residual drift.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct TextImpact {
-    started_at: Instant,
-}
-
-impl TextImpact {
-    pub(super) fn new(now: Instant) -> Self {
-        Self { started_at: now }
-    }
-
-    pub(super) fn is_done(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.started_at) >= TEXT_IMPACT_DURATION
-    }
-
-    /// Samples the transform `now`, `dpi` physical pixels per logical pixel.
-    /// Phase boundaries are continuous, and every phase ends at the next
-    /// phase's start value, so a frame-rate change cannot alter the motion.
-    pub(super) fn sample(&self, now: Instant, dpi: f32) -> TextTransform {
-        let elapsed_ms = now.saturating_duration_since(self.started_at).as_secs_f32() * 1000.0;
-        if elapsed_ms < TEXT_IMPACT_APPROACH_MS {
-            // Accelerating fall: starts at rest above the row and arrives
-            // with the highest speed, so the contact reads as a landing.
-            let u = elapsed_ms / TEXT_IMPACT_APPROACH_MS;
-            return TextTransform {
-                scale_y: 1.0,
-                dy: -TEXT_IMPACT_DROP * (1.0 - u * u) * dpi,
-            };
-        }
-        let after_approach = elapsed_ms - TEXT_IMPACT_APPROACH_MS;
-        if after_approach < TEXT_IMPACT_IMPACT_MS {
-            // Compression: fast at contact, slowing as the row absorbs it.
-            let e = ease_out_quint(after_approach / TEXT_IMPACT_IMPACT_MS);
-            return TextTransform {
-                scale_y: 1.0 + (TEXT_IMPACT_SQUASH_Y - 1.0) * e,
-                dy: 0.0,
-            };
-        }
-        let after_impact = after_approach - TEXT_IMPACT_IMPACT_MS;
-        if after_impact < TEXT_IMPACT_REBOUND_MS {
-            // Rebound: decompress through rest into a small lift. The squash
-            // has come to rest at its extreme, so this leg starts with zero
-            // velocity too — an ease-out here would launch the text upward
-            // at full speed the instant the compression stops, which reads
-            // as a snap rather than a spring returning.
-            let u = after_impact / TEXT_IMPACT_REBOUND_MS;
-            let e = u * u * (3.0 - 2.0 * u);
-            return TextTransform {
-                scale_y: TEXT_IMPACT_SQUASH_Y + (TEXT_IMPACT_REBOUND_Y - TEXT_IMPACT_SQUASH_Y) * e,
-                dy: -TEXT_IMPACT_LIFT * e * dpi,
-            };
-        }
-        let after_rebound = after_impact - TEXT_IMPACT_REBOUND_MS;
-        if after_rebound < TEXT_IMPACT_SETTLE_MS {
-            // Settle: ease the rebound peak back to exactly rest.
-            let u = (after_rebound / TEXT_IMPACT_SETTLE_MS).clamp(0.0, 1.0);
-            let e = u * u * (3.0 - 2.0 * u);
-            return TextTransform {
-                scale_y: TEXT_IMPACT_REBOUND_Y + (1.0 - TEXT_IMPACT_REBOUND_Y) * e,
-                dy: -TEXT_IMPACT_LIFT * (1.0 - e) * dpi,
-            };
-        }
-        TextTransform::IDENTITY
-    }
 }
 
 /// Duration of one hover-morph leg. The expand leg gets the full animation
