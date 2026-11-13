@@ -2847,7 +2847,8 @@ impl MainWindowState {
         if let Some(current) = &self.current {
             // Artwork is cached after first paint; paint just blends it.
             if let Some(blit) = &current.art_blit {
-                draw_art_blit(hdc, blit, art, art_x, art_y);
+                let src = art_square_source(blit.base, current.track.decoded_art_size);
+                draw_art_blit(hdc, blit, art, art_x, art_y, src);
             } else {
                 let art_rect = RECT {
                     left: art_x,
@@ -2970,7 +2971,8 @@ impl MainWindowState {
                 // Render the app icon before the source name, matching the
                 // pill's app-row convention (icon left, name right).
                 let app_text_left = if let Some(icon_blit) = &current.icon_blit {
-                    draw_art_blit(hdc, icon_blit, icon_size, text_left, app_y);
+                    let whole = (0, 0, icon_blit.base, icon_blit.base);
+                    draw_art_blit(hdc, icon_blit, icon_size, text_left, app_y, whole);
                     text_left + icon_size + icon_gap
                 } else {
                     text_left
@@ -5300,12 +5302,15 @@ fn free_art_blit(blit: &mut Option<ArtBlit>) {
 }
 
 /// Blits the cached premultiplied artwork into the tile at `px` pixels.
+/// `src` selects the visible part of the source buffer: the now-playing tile
+/// shows a centered square crop of the contained decode (the same view the
+/// old square decode produced), while the app icon uses its whole buffer.
 /// `AlphaBlend` with `AC_SRC_ALPHA` composites the premultiplied pixels
 /// source-over, so translucent artwork blends correctly over whatever is
 /// beneath the tile; a plain SRCCOPY copy would paste the premultiplied
 /// values verbatim, darkening translucent pixels.
-fn draw_art_blit(hdc: HDC, blit: &ArtBlit, px: i32, x: i32, y: i32) {
-    if px <= 0 {
+fn draw_art_blit(hdc: HDC, blit: &ArtBlit, px: i32, x: i32, y: i32, src: (i32, i32, i32, i32)) {
+    if px <= 0 || src.2 <= 0 || src.3 <= 0 {
         return;
     }
     let blend = BLENDFUNCTION {
@@ -5314,10 +5319,29 @@ fn draw_art_blit(hdc: HDC, blit: &ArtBlit, px: i32, x: i32, y: i32) {
         SourceConstantAlpha: 255,
         AlphaFormat: AC_SRC_ALPHA as u8,
     };
-    let drawn = unsafe { AlphaBlend(hdc, x, y, px, px, blit.mem, 0, 0, blit.base, blit.base, blend) };
+    let drawn = unsafe { AlphaBlend(hdc, x, y, px, px, blit.mem, src.0, src.1, src.2, src.3, blend) };
     if !drawn.as_bool() {
         log_art_blit_failure();
     }
+}
+
+/// The source rect for a square tile inside the contained decode buffer: the
+/// largest centered square of the cover, with the transparent bars excluded.
+/// A square cover (or a missing size) covers the whole buffer, so its blit is
+/// byte-identical to the old square decode.
+fn art_square_source(base: i32, content: Option<(u16, u16)>) -> (i32, i32, i32, i32) {
+    let whole = (0, 0, base, base);
+    let Some((cw, ch)) = content else {
+        return whole;
+    };
+    let (cw, ch) = (cw as i32, ch as i32);
+    if cw <= 0 || ch <= 0 || cw > base || ch > base {
+        return whole;
+    }
+    let ox = (base - cw) / 2;
+    let oy = (base - ch) / 2;
+    let side = cw.min(ch);
+    (ox + (cw - side) / 2, oy + (ch - side) / 2, side, side)
 }
 
 fn client_size(hwnd: HWND) -> (i32, i32) {
@@ -10043,5 +10067,24 @@ mod tests {
         // their document position by applying a delta to the existing scroll.
         assert_eq!(settings_focus_scroll_y(current, 8, client_h, row_h), 8);
         assert_eq!(settings_focus_scroll_y(current, 592, client_h, row_h), 592);
+    }
+
+    #[test]
+    fn art_square_source_center_crops_the_contained_decode() {
+        // A square cover fills the buffer: the blit reads all of it, so the
+        // now-playing tile is byte-identical to the old square decode.
+        assert_eq!(art_square_source(256, Some((256, 256))), (0, 0, 256, 256));
+        // A missing size falls back to the whole buffer.
+        assert_eq!(art_square_source(256, None), (0, 0, 256, 256));
+        // A 16:9 cover (256x144, centered with a 56 px bar top and bottom)
+        // crops the centered 144 px square, skipping the bars.
+        assert_eq!(art_square_source(256, Some((256, 144))), (56, 56, 144, 144));
+        // A portrait cover (210x256, 23 px bars left and right) crops the
+        // centered 210 px square.
+        assert_eq!(art_square_source(256, Some((210, 256))), (23, 23, 210, 210));
+        // A size larger than the buffer is impossible from the decode; the
+        // helper still fails closed to the whole buffer instead of reading
+        // outside it.
+        assert_eq!(art_square_source(256, Some((512, 512))), (0, 0, 256, 256));
     }
 }

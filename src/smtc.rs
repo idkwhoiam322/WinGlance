@@ -3908,6 +3908,7 @@ fn merge_track(prev: &LogicalState, read: &TrackInfo, read_artwork: bool) -> Tra
         subtitle: inherit(&read.subtitle, &prev.subtitle),
         artwork: if read_artwork { read.artwork.clone() } else { None },
         decoded_art: None,
+        decoded_art_size: None,
         artwork_lifetime: None,
         app_icon: read.app_icon.clone(),
         source_app: read.source_app.clone(),
@@ -4058,11 +4059,12 @@ fn defer_expired(deferred_at: Option<Instant>) -> bool {
 /// same buffer and the palette derived from it cannot shift between pill
 /// shows; both windows derive the side from the buffer length.
 fn with_decoded_art(mut track: TrackInfo, size: usize) -> TrackInfo {
-    track.decoded_art = track
+    let decoded = track
         .artwork
         .as_deref()
-        .and_then(|bytes| decode_artwork_pm(bytes, size))
-        .map(Arc::from);
+        .and_then(|bytes| decode_artwork_pm(bytes, size));
+    track.decoded_art = decoded.as_ref().map(|(pm, _, _)| Arc::from(pm.as_slice()));
+    track.decoded_art_size = decoded.as_ref().map(|(_, w, h)| (*w, *h));
     track
 }
 
@@ -4492,6 +4494,7 @@ fn read_track_info(
         subtitle,
         artwork,
         decoded_art: None,
+        decoded_art_size: None,
         artwork_lifetime: None,
         app_icon: None,
         source_app,

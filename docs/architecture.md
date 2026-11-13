@@ -105,7 +105,9 @@ after one hung shell call)
 - The UI thread owns all Win32 windows, the queues, and GDI surfaces. The
   SMTC worker performs the metadata + artwork reads and the fixed-size
   artwork *decode* (into a fixed `ARTWORK_DECODE`² = 256² premultiplied
-  BGRA buffer, once per unique cover). App-icon extraction runs on the
+  BGRA buffer, once per unique cover; the cover is contained and centered in
+  that square with transparent bars, and its own size travels alongside so the
+  pill can draw an aspect-preserving tile). App-icon extraction runs on the
   separate icon worker (see above). A hung shell extension cannot stall it
   indefinitely: the worker waits at most `ICON_EXTRACT_TIMEOUT` (1.5 s) per
   new source's extraction before giving up and continuing without the icon. The UI thread only converts that buffer to RGBA in

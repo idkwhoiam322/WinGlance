@@ -227,7 +227,7 @@ playing track through the normal event path.
 | `corner_radius`    | `26.0`     | 4–48    | Corner rounding in logical pixels       |
 | `compact_corner_radius` | `12.0` | 4–48    | Corner rounding of the Compact layout, in logical pixels (independent of `corner_radius`; see below) |
 | `padding`          | `15.0`      | 4–32    | Gap between pill edge and content       |
-| `art_size`         | `48`       | 24–96   | Album-art square size (pill height is derived from this) |
+| `art_size`         | `48`       | 24–96   | Album-art tile height (pill height is derived from this); the width follows the cover's aspect ratio within fixed bounds, so a 1:1 cover stays square |
 | `font_size_title`  | `16.0`     | 8–32    | Track title font size                   |
 | `font_size_artist` | `13.0`     | 8–28    | Artist (or source app) font size        |
 

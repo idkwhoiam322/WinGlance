@@ -836,6 +836,10 @@ struct OverlayState {
     /// Cached decoded artwork for the current track (RGBA8 at the full art
     /// size), so animation frames never re-decode or re-convert the cover.
     decoded_art: Option<Vec<u8>>,
+    /// Size of the contained image inside `decoded_art`: the square buffer
+    /// carries transparent bars around a rectangular cover, and the pill's
+    /// tile takes its aspect ratio from this. `None` when there is no decode.
+    decoded_art_size: Option<(u16, u16)>,
     /// The worker's decoded pixels (premultiplied BGRA) that produced
     /// `decoded_art`, so a cover change for the same song (same title+artist,
     /// different art) re-converts instead of showing the stale image. Also
@@ -1544,6 +1548,7 @@ impl OverlayState {
             anim_timer_fallback: false,
             tick_period: Duration::from_nanos(1_000_000_000 / 60),
             decoded_art: None,
+            decoded_art_size: None,
             decoded_art_source: None,
             palette: None,
             estimated_position_secs: None,
@@ -1727,12 +1732,14 @@ impl OverlayState {
     /// animation frame. The palette is derived from the same converted buffer
     /// (~0.1ms, only when a conversion happens), so no separate
     /// full-resolution decode is ever needed for color extraction.
-    fn ensure_art(&mut self, decoded: Option<&Arc<[u8]>>) {
-        let same_art = artwork_same(self.decoded_art_source.as_deref(), decoded.map(|d| d.as_ref()));
+    fn ensure_art(&mut self, decoded: Option<&Arc<[u8]>>, size: Option<(u16, u16)>) {
+        let same_art = artwork_same(self.decoded_art_source.as_deref(), decoded.map(|d| d.as_ref()))
+            && self.decoded_art_size == size;
         if same_art {
             return;
         }
         self.decoded_art = decoded.and_then(|arc| pm_bgra_to_rgba(arc));
+        self.decoded_art_size = size;
         self.decoded_art_source = decoded.cloned();
         // The worker's identity-stable palette wins when present: a re-encoded
         // thumbnail re-converts the buffer (different bytes, same cover) but
@@ -4450,6 +4457,7 @@ impl OverlayState {
         // size-reuse buffers (`dib`, `frame_scratch`) and the caches
         // (`track_cache`, fonts) stay.
         self.decoded_art = None;
+        self.decoded_art_size = None;
         self.decoded_art_source = None;
         self.palette = None;
         self.content_palette = None;
@@ -5143,9 +5151,10 @@ mod tests {
 
     use super::morph::{
         EXPAND_SPRING, TEXT_IMPACT_DURATION, TextImpact, TextTransform, animation_duration_with, art_edge_gate,
-        bounce_scale, compact_alpha, compact_metrics, compact_size, compact_title_viewport, content_size,
-        content_size_of, dim_color, expanded_alpha, lag_progress, morph_art_tile, morph_icon_pos, morph_radius,
-        morph_size, morph_symbol_pos, morph_title_band, row_unveil_alpha, spring_expand,
+        art_tile_for_height, bounce_scale, compact_alpha, compact_metrics, compact_size, compact_title_viewport,
+        content_size, content_size_of, dim_color, expanded_alpha, lag_progress, morph_art_tile, morph_icon_pos,
+        morph_radius, morph_size, morph_symbol_pos, morph_title_band, row_unveil_alpha, shrink_art_tile_to_height,
+        spring_expand, square_art_tile,
     };
     use super::render::{
         FILL_TINT_WEIGHT, RenderLayer, blend_frames, blit_packed_rows, circle_coverage, clear_frame_scratch,
@@ -5153,7 +5162,7 @@ mod tests {
         draw_aura, draw_clock_icon_pixels, draw_comet, draw_compact_pill, draw_icon_scaled, draw_pixels,
         draw_symbol_pixels, draw_text_line_pixels, draw_text_pixels, edge_fade_factor, muted_accent,
         playback_state_for_track, round_rect_coverage, round_rect_coverage_fast, round_rect_coverage_supersampled,
-        rounded_triangle_coverage, scale_frame_about, shrink_frame_scratch, tinted_fill,
+        rounded_triangle_coverage, scale_frame_about, shrink_frame_scratch, steady_art_w_for_content, tinted_fill,
     };
     use crate::events::{ARTWORK_DECODE, PlaybackType};
     use std::ptr::null_mut;
@@ -5444,7 +5453,7 @@ mod tests {
         let red = pm_art([200, 40, 40]);
         let blue = pm_art([40, 40, 200]);
 
-        state.ensure_art(Some(&red));
+        state.ensure_art(Some(&red), None);
         assert_eq!(
             state.decoded_art.as_ref().map(Vec::len),
             Some(ARTWORK_DECODE as usize * ARTWORK_DECODE as usize * 4)
@@ -5453,24 +5462,24 @@ mod tests {
 
         // Same pixels (equal bytes, different Arc): served from the cache,
         // not converted again.
-        state.ensure_art(Some(&red));
+        state.ensure_art(Some(&red), None);
         assert_eq!(state.decoded_art, first);
 
         // New pixels: converted again.
-        state.ensure_art(Some(&blue));
+        state.ensure_art(Some(&blue), None);
         assert_ne!(state.decoded_art, first);
 
         // A simulated eviction (empty buffer) with an unchanged key is a
         // no-op: a failed decode must not be re-attempted on every frame.
         state.decoded_art = None;
-        state.ensure_art(Some(&blue));
+        state.ensure_art(Some(&blue), None);
         assert!(state.decoded_art.is_none(), "same key must not re-convert");
 
         // A missing decode (corrupt art) is cached as a failure: the same
         // `None` key again is a no-op and never re-attempts conversion.
-        state.ensure_art(None);
+        state.ensure_art(None, None);
         state.decoded_art = Some(vec![0u8; 4]);
-        state.ensure_art(None);
+        state.ensure_art(None, None);
         assert_eq!(
             state.decoded_art.as_deref(),
             Some(&[0u8, 0, 0, 0][..]),
@@ -5478,7 +5487,7 @@ mod tests {
         );
 
         // A new cover after a recorded failure still converts.
-        state.ensure_art(Some(&blue));
+        state.ensure_art(Some(&blue), None);
         assert_ne!(state.decoded_art.as_ref().map(Vec::len), Some(4));
     }
 
@@ -5489,7 +5498,7 @@ mod tests {
         let red = pm_art([200, 40, 40]);
         let blue = pm_art([40, 40, 200]);
         // Without a track palette the palette derives from the converted art.
-        state.ensure_art(Some(&red));
+        state.ensure_art(Some(&red), None);
         let derived_red = state.palette.expect("a solid cover must yield a palette");
         // A worker palette wins and is immune to byte changes: a re-encoded
         // thumbnail converts a new buffer, but the accent must not shift.
@@ -5498,7 +5507,7 @@ mod tests {
             secondary: [0x44, 0x55, 0x66, 0xFF],
         };
         state.content_palette = Some(worker_palette);
-        state.ensure_art(Some(&blue));
+        state.ensure_art(Some(&blue), None);
         assert_eq!(state.palette, Some(worker_palette));
         assert_ne!(
             state.palette,
@@ -5508,13 +5517,13 @@ mod tests {
         // Same art bytes with the worker palette: the early return keeps
         // both the buffer and the palette stable.
         let before = state.decoded_art.clone();
-        state.ensure_art(Some(&blue));
+        state.ensure_art(Some(&blue), None);
         assert_eq!(state.decoded_art, before);
         assert_eq!(state.palette, Some(worker_palette));
         // A state pill (no track palette) with NEW art derives again.
         state.content_palette = None;
         let yellow = pm_art([240, 220, 40]);
-        state.ensure_art(Some(&yellow));
+        state.ensure_art(Some(&yellow), None);
         assert_ne!(state.palette, Some(worker_palette));
         assert!(state.palette.is_some());
     }
@@ -10729,14 +10738,200 @@ mod tests {
         let metrics = compact_metrics(&config);
         let appearance = &config.appearance;
         let padding = (appearance.padding * scale).round() as i32;
-        let (x0, y0, s0) = morph_art_tile(&config, inset, compact_h, scale, 0.0);
-        assert_eq!(s0, (metrics.art * scale).round() as i32, "shape-0 size");
-        assert_eq!(y0, inset + (compact_h - s0) / 2, "shape-0 y");
-        assert_eq!(x0, inset + padding, "shape-0 x");
-        let (x1, y1, s1) = morph_art_tile(&config, inset, expanded_h, scale, 1.0);
-        assert_eq!(s1, (appearance.art_size as f32 * scale).round() as i32, "shape-1 size");
-        assert_eq!(y1, inset + (expanded_h - s1) / 2, "shape-1 y");
-        assert_eq!(x1, inset + padding, "shape-1 x");
+        let t0 = morph_art_tile(&config, None, inset, compact_h, scale, 0.0);
+        assert_eq!(t0.w, (metrics.art * scale).round() as i32, "shape-0 width");
+        assert_eq!(t0.h, (metrics.art * scale).round() as i32, "shape-0 height");
+        assert_eq!(t0.y, inset + (compact_h - t0.h) / 2, "shape-0 y");
+        assert_eq!(t0.x, inset + padding, "shape-0 x");
+        let t1 = morph_art_tile(&config, None, inset, expanded_h, scale, 1.0);
+        assert_eq!(
+            t1.w,
+            (appearance.art_size as f32 * scale).round() as i32,
+            "shape-1 width"
+        );
+        assert_eq!(
+            t1.h,
+            (appearance.art_size as f32 * scale).round() as i32,
+            "shape-1 height"
+        );
+        assert_eq!(t1.y, inset + (expanded_h - t1.h) / 2, "shape-1 y");
+        assert_eq!(t1.x, inset + padding, "shape-1 x");
+        assert_eq!((t0.src_w, t0.src_h), (ARTWORK_DECODE as i32, ARTWORK_DECODE as i32));
+    }
+
+    #[test]
+    fn art_tile_follows_the_cover_aspect_within_the_width_bounds() {
+        // A 1:1 cover keeps the historical 48 px square: the whole buffer,
+        // no crop and no letterbox.
+        let square = art_tile_for_height(Some((256, 256)), 48, 1.0);
+        assert_eq!((square.w, square.h), (48, 48));
+        assert_eq!(
+            (square.src_x, square.src_y, square.src_w, square.src_h),
+            (0, 0, 256, 256)
+        );
+
+        // 16:9 grows to the 84 px ceiling and crops the sides symmetrically;
+        // the full cover height is kept below the decode's transparent bar.
+        let wide = art_tile_for_height(Some((256, 144)), 48, 1.0);
+        assert_eq!((wide.w, wide.h), (84, 48));
+        assert_eq!((wide.src_y, wide.src_h), (56, 144));
+        assert_eq!((wide.src_x, wide.src_w), (2, 252));
+
+        // Portrait (0.82:1) narrows the tile but keeps the whole frame.
+        let portrait = art_tile_for_height(Some((210, 256)), 48, 1.0);
+        assert_eq!((portrait.w, portrait.h), (39, 48));
+        assert_eq!(
+            (portrait.src_x, portrait.src_y, portrait.src_w, portrait.src_h),
+            (23, 0, 210, 256)
+        );
+
+        // Past either bound the overflow is cropped, never stretched, so the
+        // source rect keeps the destination's aspect ratio.
+        let ultrawide = art_tile_for_height(Some((256, 64)), 48, 1.0);
+        assert_eq!((ultrawide.w, ultrawide.h), (84, 48));
+        assert_eq!((ultrawide.src_x, ultrawide.src_w), (72, 112));
+        assert_eq!((ultrawide.src_y, ultrawide.src_h), (96, 64));
+        let tall = art_tile_for_height(Some((64, 256)), 48, 1.0);
+        assert_eq!((tall.w, tall.h), (32, 48));
+        assert_eq!((tall.src_x, tall.src_w), (96, 64));
+        assert_eq!((tall.src_y, tall.src_h), (80, 96));
+        for tile in [square, wide, portrait, ultrawide, tall] {
+            let src_aspect = tile.src_w as f32 / tile.src_h as f32;
+            let dst_aspect = tile.w as f32 / tile.h as f32;
+            assert!(
+                (src_aspect - dst_aspect).abs() < 0.01,
+                "source and destination aspects must match within rounding: {tile:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn square_art_tile_center_crops_the_contained_cover() {
+        // Compact art stays square and unchanged: no decode is the full
+        // buffer, exactly the pre-existing tile.
+        assert_eq!(
+            square_art_tile(None, 22),
+            super::morph::ArtTile {
+                x: 0,
+                y: 0,
+                w: 22,
+                h: 22,
+                src_x: 0,
+                src_y: 0,
+                src_w: 256,
+                src_h: 256,
+            }
+        );
+        // A wide cover is center-cropped to a square, skipping the bars: the
+        // 144 px content height is the square's side, centered horizontally.
+        let wide = square_art_tile(Some((256, 144)), 22);
+        assert_eq!((wide.src_x, wide.src_y, wide.src_w, wide.src_h), (56, 56, 144, 144));
+        // A tall cover crops top and bottom instead.
+        let tall = square_art_tile(Some((210, 256)), 22);
+        assert_eq!((tall.src_x, tall.src_y, tall.src_w, tall.src_h), (23, 23, 210, 210));
+    }
+
+    #[test]
+    fn shrink_art_tile_to_height_keeps_the_cover_crop() {
+        // The state pill's body can be shorter than the configured art: the
+        // tile shrinks but must keep showing the same part of the cover.
+        let tile = art_tile_for_height(Some((256, 144)), 48, 1.0);
+        let shrunk = shrink_art_tile_to_height(tile, 24);
+        assert_eq!((shrunk.w, shrunk.h), (42, 24));
+        assert_eq!(
+            (shrunk.src_x, shrunk.src_y, shrunk.src_w, shrunk.src_h),
+            (tile.src_x, tile.src_y, tile.src_w, tile.src_h)
+        );
+        assert_eq!(
+            shrink_art_tile_to_height(tile, 48),
+            tile,
+            "a fitting height is untouched"
+        );
+    }
+
+    #[test]
+    fn morph_art_tile_uncrops_a_wide_cover_continuously() {
+        // The morph starts on the compact square crop and ends on the
+        // expanded aspect tile; the source rect travels with it, so the
+        // cover un-crops progressively instead of snapping at either end.
+        let config = Config::default();
+        let content = Some((256u16, 144u16));
+        let compact_h = (compact_size(&config).1).round() as i32;
+        let expanded_h = (content_size(&config).1).round() as i32;
+        let compact = square_art_tile(content, (compact_metrics(&config).art).round() as i32);
+        let expanded = art_tile_for_height(content, config.appearance.art_size as i32, 1.0);
+        let t0 = morph_art_tile(&config, content, 0, compact_h, 1.0, 0.0);
+        assert_eq!(
+            (t0.w, t0.h, t0.src_x, t0.src_y, t0.src_w, t0.src_h),
+            (
+                compact.w,
+                compact.h,
+                compact.src_x,
+                compact.src_y,
+                compact.src_w,
+                compact.src_h
+            ),
+            "shape 0 must land exactly on the compact tile"
+        );
+        let t1 = morph_art_tile(&config, content, 0, expanded_h, 1.0, 1.0);
+        assert_eq!(
+            (t1.w, t1.h, t1.src_x, t1.src_y, t1.src_w, t1.src_h),
+            (
+                expanded.w,
+                expanded.h,
+                expanded.src_x,
+                expanded.src_y,
+                expanded.src_w,
+                expanded.src_h
+            ),
+            "shape 1 must land exactly on the expanded tile"
+        );
+        let mid = morph_art_tile(&config, content, 0, expanded_h, 1.0, 0.5);
+        assert!(mid.w > compact.w && mid.w < expanded.w, "width must grow: {mid:?}");
+        assert!(
+            mid.src_w > compact.src_w && mid.src_w < expanded.src_w,
+            "the crop must widen with the tile: {mid:?}"
+        );
+    }
+
+    #[test]
+    fn expanded_text_column_follows_the_art_width() {
+        // The text rows start right of the art tile: a square cover keeps
+        // the historical column, a wide cover narrows it by the extra tile
+        // width, and a portrait cover widens it. This is the layout contract
+        // for every expanded pill, steady or mid-morph.
+        let config = Config::default();
+        let mut state = OverlayState::new(config.clone(), EventQueue::default());
+        let track = MediaEvent::TrackChanged(TrackInfo {
+            source_app: "spotify".into(),
+            ..TrackInfo::default()
+        });
+        let padding = config.appearance.padding as i32;
+        let rest_bottom = state.aura_inset + content_size(&config).1.round() as i32;
+        let square_w = steady_art_w_for_content(&state, &track, rest_bottom, padding, 1.0);
+        assert_eq!(square_w, 48, "no decode keeps the historical square");
+        state.decoded_art_size = Some((256, 144));
+        let wide_w = steady_art_w_for_content(&state, &track, rest_bottom, padding, 1.0);
+        assert_eq!(wide_w, 84, "16:9 art widens the tile to the ceiling");
+        state.decoded_art_size = Some((210, 256));
+        let portrait_w = steady_art_w_for_content(&state, &track, rest_bottom, padding, 1.0);
+        assert_eq!(portrait_w, 39, "portrait art narrows the tile");
+        // The rows' left edge is the art plus the fixed 12 px gap; the band
+        // the title travels to uses the same width.
+        let width = content_size(&config).0.round() as i32;
+        let inset = state.aura_inset;
+        let band = morph_title_band(
+            &config,
+            portrait_w,
+            inset,
+            width,
+            1.0,
+            MorphProgress {
+                width: 1.0,
+                height: 1.0,
+            },
+        );
+        assert_eq!(band.left, inset + padding + portrait_w + 12);
     }
 
     #[test]
@@ -10757,6 +10952,7 @@ mod tests {
         let (vp_left, vp_right) = compact_title_viewport(&config);
         let at0 = morph_title_band(
             &config,
+            art,
             inset,
             width,
             scale,
@@ -10771,6 +10967,7 @@ mod tests {
         assert_eq!(at0.bottom, at0.top + row_h, "shape-0 bottom");
         let at1 = morph_title_band(
             &config,
+            art,
             inset,
             width,
             scale,
@@ -10801,8 +10998,10 @@ mod tests {
         let inset = 0;
         let scale = 1.0;
         let width = (content_size(&config).0 * scale).round() as i32;
+        let art = (config.appearance.art_size as f32 * scale).round() as i32;
         let expanded = morph_title_band(
             &config,
+            art,
             inset,
             width,
             scale,
@@ -10813,6 +11012,7 @@ mod tests {
         );
         let overshoot = morph_title_band(
             &config,
+            art,
             inset,
             width,
             scale,
@@ -10824,6 +11024,7 @@ mod tests {
         assert_eq!(overshoot, expanded, "the expand peak must clamp to the expanded band");
         let compact = morph_title_band(
             &config,
+            art,
             inset,
             width,
             scale,
@@ -10834,6 +11035,7 @@ mod tests {
         );
         let trough = morph_title_band(
             &config,
+            art,
             inset,
             width,
             scale,
@@ -11258,10 +11460,11 @@ mod tests {
         let inset = 0;
         let scale = 1.0;
         let width = (content_size(&config).0 * scale).round() as i32;
+        let art = (config.appearance.art_size as f32 * scale).round() as i32;
         let mut last: Option<RECT> = None;
         for i in 0..=100 {
             let t = i as f32 / 100.0;
-            let band = morph_title_band(&config, inset, width, scale, MorphProgress { width: t, height: t });
+            let band = morph_title_band(&config, art, inset, width, scale, MorphProgress { width: t, height: t });
             if let Some(prev) = last {
                 assert!(band.left >= prev.left, "left must not move left at t={t}");
                 assert!(band.right >= prev.right, "right must not move left at t={t}");
@@ -11291,11 +11494,15 @@ mod tests {
             let (_, compact_h) = content_size_of(&config, &content, true);
             let (_, expanded_h) = content_size_of(&config, &content, false);
             let pill_h = (compact_h + (expanded_h - compact_h) * height).round() as i32;
-            let (_, y, size) = morph_art_tile(&config, 0, pill_h, 1.0, shape);
-            assert!(size <= pill_h, "art must fit the body at t={t}: {size} > {pill_h}");
-            assert!(y + size <= pill_h, "art must stay inside the body at t={t}");
+            let tile = morph_art_tile(&config, None, 0, pill_h, 1.0, shape);
+            assert!(
+                tile.h <= pill_h,
+                "art must fit the body at t={t}: {} > {pill_h}",
+                tile.h
+            );
+            assert!(tile.y + tile.h <= pill_h, "art must stay inside the body at t={t}");
             assert_eq!(
-                art_edge_gate(pill_h, y, size),
+                art_edge_gate(pill_h, tile.y, tile.h),
                 1.0,
                 "the edge gate must not fade the art at t={t}"
             );

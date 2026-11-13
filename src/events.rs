@@ -211,10 +211,17 @@ pub struct TrackInfo {
     /// The artwork decoded once by the SMTC worker into premultiplied BGRA
     /// (the layout AlphaBlend/StretchDIBits consume), at the fixed
     /// `ARTWORK_DECODE`² size — both windows derive the side from the buffer
-    /// length, so any size works. Neither window ever runs the image decode
-    /// on its UI thread. The raw bytes stay attached (above) for identity and
-    /// fingerprinting.
+    /// length, so any size works. The cover is contained and centered in the
+    /// square, with fully transparent bars, so a rectangular cover keeps its
+    /// whole frame; `decoded_art_size` records the image's size inside the
+    /// buffer. Neither window ever runs the image decode on its UI thread.
+    /// The raw bytes stay attached (above) for identity and fingerprinting.
     pub decoded_art: Option<Arc<[u8]>>,
+    /// Size of the contained image inside `decoded_art`, in pixels. The
+    /// buffer is always `ARTWORK_DECODE`², so this is what tells a rectangular
+    /// cover apart from a square one; the bars around it are transparent.
+    /// `None` when there is no decode.
+    pub decoded_art_size: Option<(u16, u16)>,
     /// Shared accounting token for artwork admitted to the downstream event
     /// path. Every clone that can still retain the raw/decode buffers shares
     /// this token; its final Drop returns the reservation to the global
@@ -445,6 +452,7 @@ impl TrackInfo {
         }
         if incoming.decoded_art.is_some() {
             self.decoded_art = incoming.decoded_art.clone();
+            self.decoded_art_size = incoming.decoded_art_size;
         }
         if incoming.artwork.is_some() || incoming.decoded_art.is_some() {
             self.artwork_lifetime = incoming.artwork_lifetime.clone();
@@ -669,27 +677,41 @@ fn decode_limited(data: &[u8]) -> Option<image::DynamicImage> {
 /// StretchDIBits/AlphaBlend consume (top-down 32bpp DIB), so windows can
 /// draw the cached bitmap with a single blit instead of re-converting per
 /// paint. Runs on the SMTC worker thread, never on a UI thread.
-pub(crate) fn decode_artwork_pm(data: &[u8], size: usize) -> Option<Vec<u8>> {
+///
+/// The image is contained and centered in a `size × size` square, with the
+/// bars left fully transparent, and its own size is returned alongside the
+/// pixels. Contain keeps the whole frame: the pill can then pick any
+/// aspect-preserving tile shape from the stored size instead of losing the
+/// sides of a rectangular cover to a square crop at decode time. A square
+/// cover fills the buffer exactly, so its decode is unchanged.
+pub(crate) fn decode_artwork_pm(data: &[u8], size: usize) -> Option<(Vec<u8>, u16, u16)> {
     let image = decode_limited(data)?;
-    if image.width() == 0 || image.height() == 0 {
+    if image.width() == 0 || image.height() == 0 || size == 0 {
         return None;
     }
-    // The tile is square. `resize_to_fill` scales to cover the square and
-    // center-crops the overflow, so rectangular covers keep their proportions
-    // instead of being stretched.
-    let image = image
-        .resize_to_fill(size as u32, size as u32, image::imageops::FilterType::Triangle)
+    let size = size as u32;
+    let scale = (size as f64 / image.width() as f64).min(size as f64 / image.height() as f64);
+    let content_w = ((image.width() as f64 * scale).round() as u32).clamp(1, size);
+    let content_h = ((image.height() as f64 * scale).round() as u32).clamp(1, size);
+    let resized = image
+        .resize_exact(content_w, content_h, image::imageops::FilterType::Triangle)
         .to_rgba8();
-    let raw = image.into_raw();
-    let mut pm = Vec::with_capacity(raw.len());
-    for px in raw.as_chunks::<4>().0 {
-        let (r, g, b, a) = (px[0] as u32, px[1] as u32, px[2] as u32, px[3] as u32);
-        pm.push((b * a / 255) as u8);
-        pm.push((g * a / 255) as u8);
-        pm.push((r * a / 255) as u8);
-        pm.push(a as u8);
+    let ox = ((size - content_w) / 2) as usize;
+    let oy = ((size - content_h) / 2) as usize;
+    let side = size as usize;
+    let mut pm = vec![0u8; side * side * 4];
+    for (y, row) in resized.rows().enumerate() {
+        let dst_row = (oy + y) * side;
+        for (x, px) in row.enumerate() {
+            let off = (dst_row + ox + x) * 4;
+            let a = px[3] as u32;
+            pm[off] = (px[2] as u32 * a / 255) as u8;
+            pm[off + 1] = (px[1] as u32 * a / 255) as u8;
+            pm[off + 2] = (px[0] as u32 * a / 255) as u8;
+            pm[off + 3] = a as u8;
+        }
     }
-    Some(pm)
+    Some((pm, content_w as u16, content_h as u16))
 }
 
 #[cfg(test)]
@@ -1124,7 +1146,7 @@ mod tests {
     }
 
     #[test]
-    fn decode_artwork_center_crops_wide_images() {
+    fn decode_artwork_contains_wide_images_without_cropping() {
         use image::Rgba;
         let red = Rgba([255, 0, 0, 255]);
         let green = Rgba([0, 255, 0, 255]);
@@ -1136,15 +1158,19 @@ mod tests {
                 image.put_pixel(x, y, color);
             }
         }
-        let pixels = decode_artwork_pm(&encode_png(&image), 2).expect("decode");
-        // The centered 2x2 crop is columns 1 and 2 (green, blue). A stretch
-        // would blend the outer columns into the result instead.
-        assert_eq!(bgra_at(&pixels, 2, 0, 0), [0, 255, 0, 255]);
-        assert_eq!(bgra_at(&pixels, 2, 1, 0), [255, 0, 0, 255]);
+        let (pixels, w, h) = decode_artwork_pm(&encode_png(&image), 4).expect("decode");
+        // Contained at 1:1: all four columns survive, centered with one
+        // transparent row above and below. A square crop would have dropped
+        // the outer columns; a stretch would have blended them.
+        assert_eq!((w, h), (4, 2));
+        assert_eq!(bgra_at(&pixels, 4, 0, 0), [0, 0, 0, 0], "top bar is transparent");
+        assert_eq!(bgra_at(&pixels, 4, 0, 1), [0, 0, 255, 255]);
+        assert_eq!(bgra_at(&pixels, 4, 3, 1), [0, 255, 255, 255]);
+        assert_eq!(bgra_at(&pixels, 4, 0, 3), [0, 0, 0, 0], "bottom bar is transparent");
     }
 
     #[test]
-    fn decode_artwork_center_crops_tall_images() {
+    fn decode_artwork_contains_tall_images_without_cropping() {
         use image::Rgba;
         let red = Rgba([255, 0, 0, 255]);
         let green = Rgba([0, 255, 0, 255]);
@@ -1156,10 +1182,11 @@ mod tests {
                 image.put_pixel(x, y, color);
             }
         }
-        let pixels = decode_artwork_pm(&encode_png(&image), 2).expect("decode");
-        // The centered 2x2 crop is rows 1 and 2 (green, blue).
-        assert_eq!(bgra_at(&pixels, 2, 0, 0), [0, 255, 0, 255]);
-        assert_eq!(bgra_at(&pixels, 2, 0, 1), [255, 0, 0, 255]);
+        let (pixels, w, h) = decode_artwork_pm(&encode_png(&image), 4).expect("decode");
+        assert_eq!((w, h), (2, 4));
+        assert_eq!(bgra_at(&pixels, 4, 0, 0), [0, 0, 0, 0], "left bar is transparent");
+        assert_eq!(bgra_at(&pixels, 4, 1, 0), [0, 0, 255, 255]);
+        assert_eq!(bgra_at(&pixels, 4, 1, 3), [0, 255, 255, 255]);
     }
 
     #[test]
@@ -1170,7 +1197,8 @@ mod tests {
         image.put_pixel(1, 0, Rgba([0, 255, 0, 255]));
         image.put_pixel(0, 1, Rgba([0, 0, 255, 255]));
         image.put_pixel(1, 1, Rgba([255, 255, 0, 255]));
-        let pixels = decode_artwork_pm(&encode_png(&image), 2).expect("decode");
+        let (pixels, w, h) = decode_artwork_pm(&encode_png(&image), 2).expect("decode");
+        assert_eq!((w, h), (2, 2), "a square cover fills the buffer");
         assert_eq!(bgra_at(&pixels, 2, 0, 0), [0, 0, 255, 255]);
         assert_eq!(bgra_at(&pixels, 2, 1, 0), [0, 255, 0, 255]);
         assert_eq!(bgra_at(&pixels, 2, 0, 1), [255, 0, 0, 255]);
@@ -1182,7 +1210,8 @@ mod tests {
         use image::Rgba;
         let mut image = image::RgbaImage::new(1, 1);
         image.put_pixel(0, 0, Rgba([200, 100, 50, 128]));
-        let pixels = decode_artwork_pm(&encode_png(&image), 1).expect("decode");
+        let (pixels, w, h) = decode_artwork_pm(&encode_png(&image), 1).expect("decode");
+        assert_eq!((w, h), (1, 1));
         assert_eq!(pixels, vec![25, 50, 100, 128]);
     }
 
@@ -1191,7 +1220,8 @@ mod tests {
         use image::Rgba;
         let mut image = image::RgbaImage::new(1, 1);
         image.put_pixel(0, 0, Rgba([10, 20, 30, 255]));
-        let pixels = decode_artwork_pm(&encode_png(&image), 2).expect("decode");
+        let (pixels, w, h) = decode_artwork_pm(&encode_png(&image), 2).expect("decode");
+        assert_eq!((w, h), (2, 2));
         for y in 0..2 {
             for x in 0..2 {
                 assert_eq!(bgra_at(&pixels, 2, x, y), [30, 20, 10, 255]);

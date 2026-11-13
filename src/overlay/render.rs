@@ -1,9 +1,9 @@
 //! Pill rendering: frame composition, text rasterization and vector primitives.
 
 use super::morph::{
-    MorphProgress, TextTransform, art_edge_gate, compact_alpha, compact_metrics, compact_size, compact_title_viewport,
-    content_size_of, dim_color, expanded_alpha, morph_art_tile, morph_icon_pos, morph_radius, morph_symbol_pos,
-    morph_title_band, row_unveil_alpha,
+    MorphProgress, TextTransform, art_edge_gate, art_tile_for_height, compact_alpha, compact_metrics, compact_size,
+    compact_title_viewport, content_size_of, dim_color, expanded_alpha, morph_art_tile, morph_icon_pos, morph_radius,
+    morph_symbol_pos, morph_title_band, row_unveil_alpha, shrink_art_tile_to_height, square_art_tile,
 };
 use super::{
     CONTENT_FADE_DURATION, ChromeCache, ContentFade, DibCache, MARQUEE_FADE, MARQUEE_GAP, MARQUEE_HOLD, MarqueeCtx,
@@ -95,6 +95,7 @@ pub(super) fn blend_content_transition(
     width: usize,
     height: usize,
     config: &Config,
+    content: Option<(u16, u16)>,
     inset: usize,
     scale: f32,
     compact: bool,
@@ -106,19 +107,20 @@ pub(super) fn blend_content_transition(
     let appearance = &config.appearance;
     let padding = (appearance.padding * scale).round().max(0.0) as usize;
     let pill_h = height.saturating_sub(inset * 2);
-    let (art_size, art_y, text_left) = if compact {
+    let (art_w, art_h, art_y, text_left) = if compact {
         let metrics = compact_metrics(config);
         let art_size = (metrics.art * scale).round().max(1.0) as usize;
         let art_y = inset + pill_h.saturating_sub(art_size) / 2;
         let (title_left, _) = compact_title_viewport(config);
         let text_left = inset + (title_left * scale).round().max(0.0) as usize;
-        (art_size, art_y, text_left)
+        (art_size, art_size, art_y, text_left)
     } else {
         let available = pill_h.saturating_sub(padding * 2);
-        let art_size = ((appearance.art_size as f32 * scale).round().max(1.0) as usize).min(available.max(1));
-        let art_y = inset + pill_h.saturating_sub(art_size) / 2;
-        let text_left = inset + padding + art_size + (12.0 * scale).round().max(0.0) as usize;
-        (art_size, art_y, text_left)
+        let height = ((appearance.art_size as f32 * scale).round().max(1.0) as i32).min(available.max(1) as i32);
+        let tile = art_tile_for_height(content, height, scale);
+        let art_y = inset + pill_h.saturating_sub(tile.h as usize) / 2;
+        let text_left = inset + padding + tile.w as usize + (12.0 * scale).round().max(0.0) as usize;
+        (tile.w as usize, tile.h as usize, art_y, text_left)
     };
     let art_x = inset + padding;
     let body_bottom = height.saturating_sub(inset);
@@ -130,7 +132,7 @@ pub(super) fn blend_content_transition(
         .enumerate()
     {
         for x in 0..width {
-            let in_art = x >= art_x && x < art_x + art_size && y >= art_y && y < art_y + art_size;
+            let in_art = x >= art_x && x < art_x + art_w && y >= art_y && y < art_y + art_h;
             let in_text = x >= text_left && y >= inset && y < body_bottom;
             let weight = if in_art {
                 weights[1]
@@ -401,6 +403,7 @@ pub(super) fn render_layered(
     // one. Valid only while both frames are the same static size (Phase
     // Shown with no hover morph or bounce); any change ends the fade here,
     // and this frame renders the new content plainly.
+    let fade_art_size = shown_art_size(state, content);
     if let Some(fade) = &mut state.content_fade {
         let progress = fade_progress(fade);
         if progress >= 1.0 || fade.from_w != content_buf_w as usize || fade.from_h != content_buf_h as usize {
@@ -413,6 +416,7 @@ pub(super) fn render_layered(
                 content_buf_w as usize,
                 content_buf_h as usize,
                 &state.config,
+                fade_art_size,
                 inset as usize,
                 scale,
                 compact,
@@ -817,22 +821,25 @@ pub(super) fn draw_pixels(
     // unique cover) up front, so the aura palette below is ready and the
     // cover is never shown stale. Track pills carry the worker's decode
     // directly; state pills reuse the cached track's for the source.
-    let decoded: Option<Arc<[u8]>> = match content {
-        MediaEvent::TrackChanged(track) => track.decoded_art.clone(),
+    let (decoded, decoded_size) = match content {
+        MediaEvent::TrackChanged(track) => (track.decoded_art.clone(), track.decoded_art_size),
         MediaEvent::PlaybackStateChanged(_, source_app) => {
             if source_app.is_empty() {
-                None
+                (None, None)
             } else {
-                state.track_cache.get(source_app).and_then(|t| t.decoded_art.clone())
+                match state.track_cache.get(source_app) {
+                    Some(track) => (track.decoded_art.clone(), track.decoded_art_size),
+                    None => (None, None),
+                }
             }
         }
         MediaEvent::SessionRejected { .. }
         | MediaEvent::SourceGone { .. }
         | MediaEvent::WorkerFailed { .. }
         | MediaEvent::ArtworkBudgetExceeded
-        | MediaEvent::ProgressChanged { .. } => None,
+        | MediaEvent::ProgressChanged { .. } => (None, None),
     };
-    state.ensure_art(decoded.as_ref());
+    state.ensure_art(decoded.as_ref(), decoded_size);
     let inset = state.aura_inset as usize;
     let pill_w = width.saturating_sub(inset * 2);
     let pill_h = height.saturating_sub(inset * 2);
@@ -954,35 +961,45 @@ pub(super) fn draw_pixels(
     // instead of two tiles swapping, and only the defensive edge gate
     // (`art_edge_gate`) can dim it.
     if !compact {
-        let padding = (state.config.appearance.padding * scale).round() as usize;
-        let art_size = (state.config.appearance.art_size as f32 * scale).round() as usize;
-        let (art_size, art_y, content_alpha) = match (content, morph) {
+        let padding = (state.config.appearance.padding * scale).round() as i32;
+        let content_size = shown_art_size(state, content);
+        let configured = (state.config.appearance.art_size as f32 * scale).round() as i32;
+        let (tile, content_alpha) = match (content, morph) {
             (MediaEvent::TrackChanged(_), Some(progress)) => {
                 let shape = progress.width.min(progress.height);
-                let (_, art_y, art_size) = morph_art_tile(&state.config, inset as i32, pill_h as i32, scale, shape);
+                let tile = morph_art_tile(&state.config, content_size, inset as i32, pill_h as i32, scale, shape);
                 // The tile grows with the body and stays inside it, so it
                 // renders at full opacity for the whole leg; the gate only
                 // fades it in the extreme case where the shrinking body edge
                 // would cut through it.
-                let unveil = art_edge_gate(body_bottom, art_y, art_size);
-                (art_size as usize, art_y as usize, unveil)
+                let unveil = art_edge_gate(body_bottom, tile.y, tile.h);
+                (tile, unveil)
             }
-            (MediaEvent::TrackChanged(_), None) => (art_size, inset + pill_h.saturating_sub(art_size) / 2, 1.0),
+            (MediaEvent::TrackChanged(_), None) => {
+                let mut tile = art_tile_for_height(content_size, configured, scale);
+                tile.x = inset as i32 + padding;
+                tile.y = inset as i32 + (pill_h as i32 - tile.h) / 2;
+                (tile, 1.0)
+            }
             (MediaEvent::PlaybackStateChanged(_, _), Some(progress)) => {
                 // State pills reuse the cached track's artwork for the source
                 // that produced the state change, so a pause/play pill still
                 // shows the right cover. The art size is clamped to the pill
                 // body: the state-pill layout reserves no extra rows.
                 let shape = progress.width.min(progress.height);
-                let (_, _, morph_size) = morph_art_tile(&state.config, inset as i32, pill_h as i32, scale, shape);
-                let art_size = morph_size.min(pill_h as i32 - 2 * padding as i32);
-                let art_y = inset as i32 + (pill_h as i32 - art_size) / 2;
-                let unveil = art_edge_gate(body_bottom, art_y, art_size);
-                (art_size as usize, art_y as usize, unveil)
+                let tile = morph_art_tile(&state.config, content_size, inset as i32, pill_h as i32, scale, shape);
+                let max_h = (pill_h as i32 - 2 * padding).max(1);
+                let mut tile = shrink_art_tile_to_height(tile, max_h);
+                tile.y = inset as i32 + (pill_h as i32 - tile.h) / 2;
+                let unveil = art_edge_gate(body_bottom, tile.y, tile.h);
+                (tile, unveil)
             }
             (MediaEvent::PlaybackStateChanged(_, _), None) => {
-                let art_size = art_size.min(pill_h.saturating_sub(2 * padding));
-                (art_size, inset + pill_h.saturating_sub(art_size) / 2, 1.0)
+                let max_h = (pill_h as i32 - 2 * padding).max(1);
+                let mut tile = art_tile_for_height(content_size, configured.min(max_h), scale);
+                tile.x = inset as i32 + padding;
+                tile.y = inset as i32 + (pill_h as i32 - tile.h) / 2;
+                (tile, 1.0)
             }
             // Never rendered: SessionRejected is filtered out before enqueue.
             (
@@ -995,19 +1012,20 @@ pub(super) fn draw_pixels(
             ) => return Ok(()),
         };
         if content_alpha > 0.0 {
-            let art_radius = art_size as f32 * 0.2;
-            let art_x = inset + padding;
-            let rim_stroke_w = art_rim_stroke_width(&state.config, art_size, scale);
+            let art_radius = tile.w.min(tile.h) as f32 * 0.2;
+            let rim_stroke_w = art_rim_stroke_width(&state.config, tile.h as usize, scale);
             let (source_icon, fallback_playback, fallback_type) = no_art_source_identity(state, content);
             draw_art_tile(
                 pixels,
                 width,
                 state.palette,
                 state.config.appearance.accent_color,
-                art_x,
-                art_y,
-                art_size,
+                tile.x as usize,
+                tile.y as usize,
+                tile.w as usize,
+                tile.h as usize,
                 art_radius,
+                (tile.src_x, tile.src_y, tile.src_w, tile.src_h),
                 state.decoded_art.as_deref(),
                 source_icon,
                 fallback_playback,
@@ -1019,6 +1037,47 @@ pub(super) fn draw_pixels(
         }
     }
     Ok(())
+}
+
+/// The decoded cover size the pill is showing for `content`: a track pill
+/// carries it directly, a state pill reuses the cached track's. `None` when
+/// there is no decoded cover, which the tile treats as a full square.
+fn shown_art_size(state: &OverlayState, content: &MediaEvent) -> Option<(u16, u16)> {
+    match content {
+        MediaEvent::TrackChanged(track) => track.decoded_art_size,
+        MediaEvent::PlaybackStateChanged(_, source_app) if !source_app.is_empty() => state
+            .track_cache
+            .get(source_app)
+            .and_then(|track| track.decoded_art_size),
+        _ => None,
+    }
+}
+
+/// Width of the steady expanded art tile for `content`. The text rows start
+/// right of the art, so their left edge follows the cover's aspect ratio: a
+/// 16:9 cover makes a wider tile and a narrower text column, a square one
+/// keeps the historical 48 px column. The height clamp mirrors the steady
+/// draw path for each content kind, so the rows always agree with the tile
+/// drawn beside them.
+pub(super) fn steady_art_w_for_content(
+    state: &OverlayState,
+    content: &MediaEvent,
+    rest_body_bottom: i32,
+    padding: i32,
+    scale: f32,
+) -> i32 {
+    let configured = (state.config.appearance.art_size as f32 * scale).round() as i32;
+    let height = match content {
+        MediaEvent::TrackChanged(_) => configured,
+        MediaEvent::PlaybackStateChanged(_, _) => {
+            // The state pill's layout reserves no spare rows, so its tile is
+            // clamped to the rest body exactly like the draw path.
+            let max_h = (rest_body_bottom - state.aura_inset - 2 * padding).max(1);
+            configured.min(max_h)
+        }
+        _ => configured,
+    };
+    art_tile_for_height(state.decoded_art_size, height, scale).w
 }
 
 /// Returns the already-owned source identity used when album art is absent.
@@ -1067,14 +1126,16 @@ fn art_rim_stroke_width(config: &Config, art_size: usize, scale: f32) -> f32 {
     (1.0 + 0.5 * t) * scale
 }
 
-/// Draws the art tile at (art_x, art_y): the accent halo behind the square,
+/// Draws the art tile at (art_x, art_y): the accent halo behind the tile,
 /// the cover (or a source-identity fallback tile when no art decoded) and the
 /// glowing rim. Shared by the track- and state-pill arms, which differ only in the
 /// art-size clamp the caller applies. The mask radius must match the one
 /// `draw_art_scaled` uses for the art bitmap itself, not the pill's
 /// `corner_radius` (either pill radius — this runs on the expanded-only
 /// path) — otherwise the halo/rim are rounder than the art beneath
-/// them and visibly don't hug its corners.
+/// them and visibly don't hug its corners. `src` selects the visible part of
+/// the square decode buffer; it is the full content for a steady tile and an
+/// interpolated crop during a morph.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_art_tile(
     pixels: &mut [u8],
@@ -1083,8 +1144,10 @@ pub(super) fn draw_art_tile(
     accent: [u8; 4],
     art_x: usize,
     art_y: usize,
-    art_size: usize,
+    art_w: usize,
+    art_h: usize,
     art_radius: f32,
+    src: (i32, i32, i32, i32),
     decoded_art: Option<&[u8]>,
     source_icon: Option<&[u8]>,
     fallback_playback: PlaybackState,
@@ -1093,16 +1156,17 @@ pub(super) fn draw_art_tile(
     rim_stroke_w: f32,
     content_alpha: f32,
 ) {
-    // Album art halo: subtle accent glow behind the art square.
+    // Album art halo: subtle accent glow behind the art tile.
     if let Some(c) = palette.map(|p| p.primary) {
         let halo_pad = (1.5 * scale).round() as usize;
-        let halo_size = art_size + halo_pad * 2;
+        let halo_w = art_w + halo_pad * 2;
+        let halo_h = art_h + halo_pad * 2;
         let halo_x = art_x.saturating_sub(halo_pad);
         let halo_y = art_y.saturating_sub(halo_pad);
         let halo_radius = art_radius + halo_pad as f32;
-        for dy in 0..halo_size {
-            for dx in 0..halo_size {
-                let cov = round_rect_coverage(dx as f32, dy as f32, halo_size as f32, halo_size as f32, halo_radius);
+        for dy in 0..halo_h {
+            for dx in 0..halo_w {
+                let cov = round_rect_coverage(dx as f32, dy as f32, halo_w as f32, halo_h as f32, halo_radius);
                 if cov > 0.0 {
                     let alpha = (c[3] as f32 * 0.75 * content_alpha * cov) as u32;
                     composite(pixels, width, halo_x + dx, halo_y + dy, [c[0], c[1], c[2]], alpha);
@@ -1111,7 +1175,18 @@ pub(super) fn draw_art_tile(
         }
     }
     if let Some(art) = decoded_art {
-        draw_art_scaled(pixels, width, art, art_x, art_y, art_size, accent, content_alpha);
+        draw_art_scaled(
+            pixels,
+            width,
+            art,
+            art_x,
+            art_y,
+            art_w,
+            art_h,
+            src,
+            accent,
+            content_alpha,
+        );
     } else {
         draw_no_art_source_tile(
             pixels,
@@ -1119,7 +1194,8 @@ pub(super) fn draw_art_tile(
             accent,
             art_x,
             art_y,
-            art_size,
+            art_w,
+            art_h,
             art_radius,
             source_icon,
             fallback_playback,
@@ -1132,9 +1208,9 @@ pub(super) fn draw_art_tile(
     // 1.5 in Expanded, following the cover size continuously through morphs.
     if let Some(c) = palette.map(|p| p.primary) {
         let stroke_w = rim_stroke_w.max(0.5);
-        for dy in 0..art_size {
-            for dx in 0..art_size {
-                let d = round_rect_signed_dist(dx as f32, dy as f32, art_size as f32, art_size as f32, art_radius);
+        for dy in 0..art_h {
+            for dx in 0..art_w {
+                let d = round_rect_signed_dist(dx as f32, dy as f32, art_w as f32, art_h as f32, art_radius);
                 if d.abs() < stroke_w {
                     let edge = 1.0 - d.abs() / stroke_w;
                     let alpha = (c[3] as f32 * 0.9 * content_alpha * edge) as u32;
@@ -1157,7 +1233,8 @@ pub(super) fn draw_no_art_source_tile(
     accent: [u8; 4],
     art_x: usize,
     art_y: usize,
-    art_size: usize,
+    art_w: usize,
+    art_h: usize,
     art_radius: f32,
     source_icon: Option<&[u8]>,
     fallback_playback: PlaybackState,
@@ -1165,7 +1242,7 @@ pub(super) fn draw_no_art_source_tile(
     scale: f32,
     content_alpha: f32,
 ) {
-    if art_size == 0 || content_alpha <= 0.0 {
+    if art_w == 0 || art_h == 0 || content_alpha <= 0.0 {
         return;
     }
 
@@ -1178,8 +1255,8 @@ pub(super) fn draw_no_art_source_tile(
         width,
         art_x as i32,
         art_y as i32,
-        art_size as i32,
-        art_size as i32,
+        art_w as i32,
+        art_h as i32,
         art_radius,
         fill,
     );
@@ -1187,9 +1264,9 @@ pub(super) fn draw_no_art_source_tile(
     // A soft accent rim keeps the no-art tile aligned with the real-cover
     // treatment even when no palette was available to drive the normal rim.
     let stroke_w = (1.25 * scale).round().max(1.0);
-    for dy in 0..art_size {
-        for dx in 0..art_size {
-            let d = round_rect_signed_dist(dx as f32, dy as f32, art_size as f32, art_size as f32, art_radius);
+    for dy in 0..art_h {
+        for dx in 0..art_w {
+            let d = round_rect_signed_dist(dx as f32, dy as f32, art_w as f32, art_h as f32, art_radius);
             if d.abs() < stroke_w {
                 let edge = 1.0 - d.abs() / stroke_w;
                 let alpha = (accent[3] as f32 * 0.55 * content_alpha * edge) as u32;
@@ -1205,9 +1282,10 @@ pub(super) fn draw_no_art_source_tile(
         }
     }
 
-    let mark_size = ((art_size as f32 * 0.58).round() as usize).clamp(1, art_size);
-    let mark_x = art_x + (art_size - mark_size) / 2;
-    let mark_y = art_y + (art_size - mark_size) / 2;
+    let short_side = art_w.min(art_h);
+    let mark_size = ((short_side as f32 * 0.58).round() as usize).clamp(1, short_side);
+    let mark_x = art_x + (art_w - mark_size) / 2;
+    let mark_y = art_y + (art_h - mark_size) / 2;
     if let Some(icon) = source_icon.filter(|icon| icon.len() >= 24 * 24 * 4) {
         draw_icon_scaled(pixels, width, icon, 24, mark_x, mark_y, mark_size, 0.92 * content_alpha);
     } else {
@@ -1423,17 +1501,20 @@ pub(super) fn draw_art_scaled(
     art: &[u8],
     x: usize,
     y: usize,
-    size: usize,
+    w: usize,
+    h: usize,
+    src: (i32, i32, i32, i32),
     accent: [u8; 4],
     content_alpha: f32,
 ) {
     let base = (art.len() / 4) as f64;
     let base = base.sqrt() as usize;
-    if size == 0 || base == 0 || base * base * 4 != art.len() {
-        draw_placeholder(pixels, width, x, y, size, dim_color(accent, content_alpha));
+    if w == 0 || h == 0 || base == 0 || base * base * 4 != art.len() {
+        draw_placeholder(pixels, width, x, y, w.max(h), dim_color(accent, content_alpha));
         return;
     }
-    let radius = size as f32 * 0.2;
+    let radius = w.min(h) as f32 * 0.2;
+    let (src_x, src_y, src_w, src_h) = (src.0, src.1, src.2.max(1), src.3.max(1));
     // Filter in premultiplied space: the source is straight RGBA, and
     // bilinear-averaging straight RGB across a transparent neighbor bleeds
     // that neighbor's zero RGB into the result — a dark fringe just inside
@@ -1457,16 +1538,20 @@ pub(super) fn draw_art_scaled(
             a[3] + (b[3] - a[3]) * t,
         ]
     };
-    for dy in 0..size {
-        for dx in 0..size {
-            let coverage = round_rect_coverage(dx as f32, dy as f32, size as f32, size as f32, radius);
+    for dy in 0..h {
+        for dx in 0..w {
+            let coverage = round_rect_coverage(dx as f32, dy as f32, w as f32, h as f32, radius);
             if coverage <= 0.0 {
                 continue;
             }
-            let sx = (dx as f32 + 0.5) * base as f32 / size as f32 - 0.5;
-            let sy = (dy as f32 + 0.5) * base as f32 / size as f32 - 0.5;
+            // Each axis maps its own destination span onto the source rect,
+            // so the cover keeps its aspect ratio at any tile shape.
+            let sx = src_x as f32 + (dx as f32 + 0.5) * src_w as f32 / w as f32 - 0.5;
+            let sy = src_y as f32 + (dy as f32 + 0.5) * src_h as f32 / h as f32 - 0.5;
             let x0 = sx.max(0.0) as usize;
             let y0 = sy.max(0.0) as usize;
+            let x0 = x0.min(base - 1);
+            let y0 = y0.min(base - 1);
             let x1 = (x0 + 1).min(base - 1);
             let y1 = (y0 + 1).min(base - 1);
             let fx = (sx - x0 as f32).clamp(0.0, 1.0);
@@ -2165,6 +2250,7 @@ pub(super) fn draw_pill_text_rows(
     content_alpha: f32,
     body_bottom: i32,
     rest_body_bottom: i32,
+    art_w: i32,
     skip_title: bool,
 ) {
     let inset = state.aura_inset;
@@ -2192,8 +2278,7 @@ pub(super) fn draw_pill_text_rows(
         content_alpha,
     );
     let padding = (appearance.padding * scale) as i32;
-    let art = (appearance.art_size as f32 * scale) as i32;
-    let left = inset + padding + art + (12.0 * scale) as i32;
+    let left = inset + padding + art_w + (12.0 * scale) as i32;
     let right = width - inset - padding;
 
     // Font-driven row heights: bands are sized from the actual fonts, so
@@ -2473,6 +2558,8 @@ pub(super) fn draw_expanded_pill_text(
     skip_title: bool,
     layer: RenderLayer,
 ) {
+    let padding = (state.config.appearance.padding * scale) as i32;
+    let art_w = steady_art_w_for_content(state, content, rest_body_bottom, padding, scale);
     match content {
         MediaEvent::TrackChanged(track) => {
             // The pill pieces were resolved when the content changed (see
@@ -2491,6 +2578,7 @@ pub(super) fn draw_expanded_pill_text(
                 content_alpha,
                 body_bottom,
                 rest_body_bottom,
+                art_w,
                 skip_title,
             );
             state.pill_text = Some(pill);
@@ -2515,6 +2603,7 @@ pub(super) fn draw_expanded_pill_text(
                     content_alpha,
                     body_bottom,
                     rest_body_bottom,
+                    art_w,
                     skip_title,
                 );
                 state.pill_text = Some(pill);
@@ -2524,9 +2613,7 @@ pub(super) fn draw_expanded_pill_text(
                 // "Unknown Artist" artist row.
                 let appearance = &state.config.appearance;
                 let inset = state.aura_inset;
-                let padding = (appearance.padding * scale) as i32;
-                let art = (appearance.art_size as f32 * scale) as i32;
-                let left = inset + padding + art + (12.0 * scale) as i32;
+                let left = inset + padding + art_w + (12.0 * scale) as i32;
                 let right = width - inset - padding;
                 let fs_title = appearance.font_size_title * scale;
                 let fs_artist = appearance.font_size_artist * scale;
@@ -2692,8 +2779,10 @@ pub(super) fn draw_compact_pill(
     // `Foreground` pass. Missing cover art reuses the source icon already
     // carried by the track/cache, so it adds no shell work or retained memory.
     if layer != RenderLayer::Foreground {
-        let art_size = art_size as usize;
-        let rim_stroke_w = art_rim_stroke_width(&state.config, art_size, scale);
+        let tile = square_art_tile(state.decoded_art_size, art_size);
+        let art_w = tile.w as usize;
+        let art_h = tile.h as usize;
+        let rim_stroke_w = art_rim_stroke_width(&state.config, art_h, scale);
         let (source_icon, fallback_playback, fallback_type) = no_art_source_identity(state, content);
         draw_art_tile(
             pixels,
@@ -2702,8 +2791,10 @@ pub(super) fn draw_compact_pill(
             appearance.accent_color,
             art_x as usize,
             art_y as usize,
-            art_size,
-            art_size as f32 * 0.2,
+            art_w,
+            art_h,
+            art_h as f32 * 0.2,
+            (tile.src_x, tile.src_y, tile.src_w, tile.src_h),
             state.decoded_art.as_deref(),
             source_icon,
             fallback_playback,
@@ -2941,9 +3032,12 @@ pub(super) fn draw_morph_content(
 
     // The traveling title: one instance, moving from the compact band to
     // the expanded title row. The marquee state rides along in the same
-    // slot both layouts use.
+    // slot both layouts use. The expanded endpoint uses the steady art
+    // tile's width, so the band lands exactly on the rows drawn below.
     if !title.is_empty() {
-        let band = morph_title_band(&state.config, inset, width, scale, progress);
+        let padding = (appearance.padding * scale) as i32;
+        let expanded_art_w = steady_art_w_for_content(state, content, rest_body_bottom, padding, scale);
+        let band = morph_title_band(&state.config, expanded_art_w, inset, width, scale, progress);
         let fs_title = appearance.font_size_title * scale;
         let (font_title, h_title) = state.fonts.font_for(fs_title as i32, true);
         let transform = state.text_transform;

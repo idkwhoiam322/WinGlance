@@ -2,7 +2,7 @@
 
 use super::{BOUNCE_OVER, EXPAND_SPRING_PEAK, LEAVE_DEBOUNCE, MORPH_LAG, ROW_HEIGHT};
 use crate::config::Config;
-use crate::events::MediaEvent;
+use crate::events::{ARTWORK_DECODE, MediaEvent};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::RECT;
 
@@ -622,21 +622,157 @@ pub(super) fn lerp_edge(a: i32, b: i32, t: f32) -> i32 {
     (a as f32 + (b as f32 - a as f32) * t).round() as i32
 }
 
-/// The morph artwork tile: the side length lerps between the compact and
-/// expanded art sizes on the shape progress while the tile stays vertically
-/// centered in the current body. At either endpoint the frame's body has the
+/// Bounds on the expanded art tile's width, logical px. The tile's height
+/// stays `appearance.art_size`, so a 1:1 cover is exactly the configured
+/// square; a wider cover grows up to `ART_MAX_W` before the sides are
+/// cropped, and a narrower one shrinks to `ART_MIN_W` before the top and
+/// bottom are.
+const ART_MAX_W: f32 = 84.0;
+const ART_MIN_W: f32 = 32.0;
+
+/// One artwork tile: the destination rect in physical px plus the source
+/// rect inside the fixed `ARTWORK_DECODE`² decode buffer. The buffer holds
+/// the cover contained and centered, so the source rect is what selects the
+/// visible part of it; `src_w / src_h` always matches `w / h` unless a width
+/// bound forced a centered crop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ArtTile {
+    pub(super) x: i32,
+    pub(super) y: i32,
+    pub(super) w: i32,
+    pub(super) h: i32,
+    pub(super) src_x: i32,
+    pub(super) src_y: i32,
+    pub(super) src_w: i32,
+    pub(super) src_h: i32,
+}
+
+/// The cover's size inside the decode buffer. A missing decode (or a
+/// degenerate size) is treated as the full square, which reproduces the
+/// pre-existing square tile.
+fn art_content_size(content: Option<(u16, u16)>) -> (i32, i32) {
+    let fallback = ARTWORK_DECODE as i32;
+    match content {
+        Some((w, h)) if w > 0 && h > 0 => (w as i32, h as i32),
+        _ => (fallback, fallback),
+    }
+}
+
+/// The top-left corner of the contained cover inside the square decode
+/// buffer. The decode centers the cover and leaves transparent bars around
+/// it, so every source rect is offset by this before it is sampled.
+fn art_content_origin(cw: i32, ch: i32) -> (i32, i32) {
+    ((ARTWORK_DECODE as i32 - cw) / 2, (ARTWORK_DECODE as i32 - ch) / 2)
+}
+
+/// A square tile of `side` px showing a centered square crop of the cover.
+/// Compact keeps the pre-existing square art, and so does the history list.
+pub(super) fn square_art_tile(content: Option<(u16, u16)>, side: i32) -> ArtTile {
+    let (cw, ch) = art_content_size(content);
+    let (ox, oy) = art_content_origin(cw, ch);
+    let crop = cw.min(ch);
+    ArtTile {
+        x: 0,
+        y: 0,
+        w: side.max(1),
+        h: side.max(1),
+        src_x: ox + (cw - crop) / 2,
+        src_y: oy + (ch - crop) / 2,
+        src_w: crop,
+        src_h: crop,
+    }
+}
+
+/// An expanded tile of the given height whose width follows the cover's
+/// aspect ratio, clamped to the configured bounds. When a bound bites, the
+/// source rect is cropped symmetrically on the overflowing axis, so the
+/// cover is never stretched.
+pub(super) fn art_tile_for_height(content: Option<(u16, u16)>, height: i32, scale: f32) -> ArtTile {
+    let (cw, ch) = art_content_size(content);
+    let (ox, oy) = art_content_origin(cw, ch);
+    let height = height.max(1);
+    let ideal_w = ((height as f32) * cw as f32 / ch as f32).round().max(1.0) as i32;
+    let min_w = ((ART_MIN_W * scale).round() as i32).max(1);
+    let max_w = ((ART_MAX_W * scale).round() as i32).max(min_w);
+    let w = ideal_w.clamp(min_w, max_w);
+    let (src_x, src_y, src_w, src_h) = if w < ideal_w {
+        // Wider than the bound: keep the full height, crop the sides.
+        let src_w = (ch as i64 * w as i64 / height as i64).clamp(1, cw as i64) as i32;
+        (ox + (cw - src_w) / 2, oy, src_w, ch)
+    } else if w > ideal_w {
+        // Narrower than the bound: keep the full width, crop top and bottom.
+        let src_h = (cw as i64 * height as i64 / w as i64).clamp(1, ch as i64) as i32;
+        (ox, oy + (ch - src_h) / 2, cw, src_h)
+    } else {
+        (ox, oy, cw, ch)
+    };
+    ArtTile {
+        x: 0,
+        y: 0,
+        w,
+        h: height,
+        src_x,
+        src_y,
+        src_w,
+        src_h,
+    }
+}
+
+/// Shrinks a tile to `height` px, scaling its width with it. The source
+/// rect is unchanged: the tile shows the same part of the cover, only
+/// smaller. Used by the state pill, whose body has no spare rows and can be
+/// shorter than the configured art size.
+pub(super) fn shrink_art_tile_to_height(tile: ArtTile, height: i32) -> ArtTile {
+    if tile.h <= 0 || height >= tile.h {
+        return tile;
+    }
+    let num = height.max(1) as i64;
+    let den = tile.h as i64;
+    ArtTile {
+        x: tile.x,
+        y: tile.y,
+        w: ((tile.w as i64 * num / den) as i32).max(1),
+        h: num as i32,
+        src_x: tile.src_x,
+        src_y: tile.src_y,
+        src_w: tile.src_w,
+        src_h: tile.src_h,
+    }
+}
+
+/// The morph artwork tile: the destination size lerps between the compact
+/// square and the expanded aspect-preserving tile on the shape progress,
+/// while the tile stays vertically centered in the current body. The source
+/// rect lerps with it, so a rectangular cover un-crops continuously instead
+/// of snapping at either end. At either endpoint the frame's body has the
 /// matching layout height, so the tile lands exactly on the steady compact
-/// tile (shape 0) or the steady expanded tile (shape 1) at 1.0 DPI; in
-/// between it grows and slides toward the body's center with the card.
+/// tile (shape 0) or the steady expanded tile (shape 1) at 1.0 DPI.
 /// `pill_h` is the current body height (animated window height minus the
 /// aura insets).
-pub(super) fn morph_art_tile(config: &Config, inset: i32, pill_h: i32, scale: f32, shape: f32) -> (i32, i32, i32) {
+pub(super) fn morph_art_tile(
+    config: &Config,
+    content: Option<(u16, u16)>,
+    inset: i32,
+    pill_h: i32,
+    scale: f32,
+    shape: f32,
+) -> ArtTile {
     let appearance = &config.appearance;
     let padding = (appearance.padding * scale).round() as i32;
-    let compact = compact_metrics(config).art * scale;
-    let expanded = appearance.art_size as f32 * scale;
-    let size = (compact + (expanded - compact) * shape).round() as i32;
-    (inset + padding, inset + (pill_h - size) / 2, size)
+    let compact = square_art_tile(content, (compact_metrics(config).art * scale).round() as i32);
+    let expanded = art_tile_for_height(content, (appearance.art_size as f32 * scale).round() as i32, scale);
+    let t = shape.clamp(0.0, 1.0);
+    let h = lerp_edge(compact.h, expanded.h, t);
+    ArtTile {
+        x: inset + padding,
+        y: inset + (pill_h - h) / 2,
+        w: lerp_edge(compact.w, expanded.w, t),
+        h,
+        src_x: lerp_edge(compact.src_x, expanded.src_x, t),
+        src_y: lerp_edge(compact.src_y, expanded.src_y, t),
+        src_w: lerp_edge(compact.src_w, expanded.src_w, t),
+        src_h: lerp_edge(compact.src_h, expanded.src_h, t),
+    }
 }
 
 /// The art tile's edge gate during a morph: full opacity while the tile fits
@@ -645,8 +781,8 @@ pub(super) fn morph_art_tile(config: &Config, inset: i32, pill_h: i32, scale: f3
 /// the gate never bites — unlike `row_unveil_alpha`, it is not normalized
 /// against the rest height, because the tile must not fade while it simply
 /// waits for the body to finish growing.
-pub(super) fn art_edge_gate(body_bottom: i32, art_y: i32, art_size: i32) -> f32 {
-    ((body_bottom - art_y) as f32 / art_size as f32).clamp(0.0, 1.0)
+pub(super) fn art_edge_gate(body_bottom: i32, art_y: i32, art_h: i32) -> f32 {
+    ((body_bottom - art_y) as f32 / art_h.max(1) as f32).clamp(0.0, 1.0)
 }
 
 /// The morph title band: the compact band (right of the small art,
@@ -655,12 +791,20 @@ pub(super) fn art_edge_gate(body_bottom: i32, art_y: i32, art_size: i32) -> f32 
 /// each edge on its own axis's progress. The compact end is pinned to the
 /// compact body, so the title stays put while the window grows and only
 /// starts traveling as the progress advances; the expanded end matches the
-/// steady expanded band exactly.
-pub(super) fn morph_title_band(config: &Config, inset: i32, width: i32, scale: f32, progress: MorphProgress) -> RECT {
+/// steady expanded band exactly, including the art tile's aspect-dependent
+/// width, which the caller resolves the same way the steady draw path does.
+pub(super) fn morph_title_band(
+    config: &Config,
+    expanded_art_w: i32,
+    inset: i32,
+    width: i32,
+    scale: f32,
+    progress: MorphProgress,
+) -> RECT {
     let appearance = &config.appearance;
     let padding = (appearance.padding * scale).round() as i32;
     let row_h = (appearance.font_size_title * ROW_HEIGHT * scale).round() as i32;
-    let art = (appearance.art_size as f32 * scale).round() as i32;
+    let art = expanded_art_w.max(1);
     let symbol = (compact_metrics(config).symbol * scale).round() as i32;
     let label_w = symbol + (16.0 * scale).round() as i32;
     let (vp_left, vp_right) = compact_title_viewport(config);
