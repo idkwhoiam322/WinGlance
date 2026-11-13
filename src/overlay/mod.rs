@@ -1142,11 +1142,16 @@ pub(crate) fn set_duration(hwnd: HWND, duration_ms: u64) {
 
 /// Applies the capture-exclusion affinity to the overlay window. The overlay
 /// uses one HWND for both the Compact and Expanded layouts, so one affinity
-/// covers both. A failed call is logged; the overlay stays capturable.
+/// covers both. The glass body is a second HWND, so the setting is forwarded
+/// to it as well; a failed call is logged and that window stays capturable.
 fn apply_capture_exclusion(hwnd: HWND, enabled: bool) {
     match unsafe { set_window_display_affinity(hwnd, enabled) } {
         Ok(()) => debug!("overlay capture exclusion applied: {enabled}"),
         Err(error) => warn!("SetWindowDisplayAffinity failed while setting capture exclusion to {enabled}: {error}"),
+    }
+    let state_ptr = window_state::<OverlayState>(hwnd);
+    if !state_ptr.is_null() {
+        unsafe { (*state_ptr).backdrop.set_capture_exclusion(enabled) };
     }
 }
 

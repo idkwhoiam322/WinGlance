@@ -8,7 +8,7 @@
 //! The companion is created only when the user enables the feature, never
 //! receives input or activation, and fails closed to the existing solid pill.
 
-use crate::winapi::set_window_pos;
+use crate::winapi::{set_window_display_affinity, set_window_pos};
 use crate::winutil::{register_class_once, system_preferences, wide};
 use log::{debug, warn};
 use std::mem::size_of;
@@ -264,6 +264,11 @@ pub(super) struct Backdrop {
     unavailable: bool,
     enabled: bool,
     blur_amount: Option<u8>,
+    /// The overlay's current capture-exclusion setting. The glass is a
+    /// separate HWND, so it needs its own affinity call; the value is kept
+    /// here so a glass window created after the user toggled the setting
+    /// inherits it instead of staying capturable.
+    excluded: bool,
 }
 
 impl Backdrop {
@@ -300,6 +305,11 @@ impl Backdrop {
                 self.composition = Some(composition);
                 self.blur_amount = Some(blur_amount);
                 self.enabled = true;
+                // The glass is its own top-level HWND, so the affinity set on
+                // the overlay does not cover it. Apply the remembered setting
+                // now, or an excluded pill leaves this blurred, tinted body
+                // visible in every capture.
+                self.apply_capture_exclusion();
                 debug!("Windows 11 Composition glass initialized");
                 true
             }
@@ -314,6 +324,28 @@ impl Backdrop {
 
     pub(super) fn active(&self) -> bool {
         self.enabled && !self.hwnd.0.is_null() && self.composition.is_some()
+    }
+
+    /// Remembers the overlay's capture-exclusion setting and applies it to the
+    /// glass window when one exists. A window created later picks the value up
+    /// from `prepare`, so toggling the setting before the first render still
+    /// excludes the glass.
+    pub(super) fn set_capture_exclusion(&mut self, enabled: bool) {
+        self.excluded = enabled;
+        self.apply_capture_exclusion();
+    }
+
+    fn apply_capture_exclusion(&self) {
+        if self.hwnd.0.is_null() {
+            return;
+        }
+        match unsafe { set_window_display_affinity(self.hwnd, self.excluded) } {
+            Ok(()) => debug!("glass capture exclusion applied: {}", self.excluded),
+            Err(error) => warn!(
+                "SetWindowDisplayAffinity failed on the glass window (exclusion {}): {error}",
+                self.excluded
+            ),
+        }
     }
 
     /// Places and updates the body-only material directly below the layered
