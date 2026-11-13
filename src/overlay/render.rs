@@ -162,7 +162,6 @@ pub(super) fn render_layered(
     position: POINT,
     compact: bool,
     morph: Option<MorphProgress>,
-    scale_factor: f32,
     orbit_angle: Option<f32>,
 ) -> Result<()> {
     let glass_requested = state.config.overlay.glass_effect;
@@ -172,35 +171,12 @@ pub(super) fn render_layered(
     let inset = state.aura_inset;
     let buf_w = (width + inset * 2).max(1);
     let buf_h = (height + inset * 2).max(1);
-    // Near rest, skip the full-frame bilinear pass and compose directly into
-    // the actual window dimensions. The bounce still owns the window geometry;
-    // only the imperceptible final resample is bypassed.
-    let scale_factor = if scale_frame_needs_resample(scale_factor) {
-        scale_factor
-    } else {
-        1.0
-    };
-    // The expand's over-bounce renders the final layout at its true size and
-    // scales the composed frame about the anchor into the window-sized buffer
-    // (see `scale_frame_about`); the content's own pill size is the window
-    // size divided by the scale factor. Outside the bounce
-    // (`scale_factor == 1`) the content size is the window size, as always.
-    let content_w = if scale_factor == 1.0 {
-        width
-    } else {
-        (width as f32 / scale_factor).round().max(1.0) as i32
-    };
-    let content_h = if scale_factor == 1.0 {
-        height
-    } else {
-        (height as f32 / scale_factor).round().max(1.0) as i32
-    };
     // Keep the custom Composition material in exact lockstep with the body,
-    // including morph/bounce radius, palette tint and the foreground fade.
-    // Sync happens before rasterization so a Composition failure can disable
-    // the material immediately and this same frame falls back to the normal
-    // solid renderer rather than flashing an under-filled pill.
-    let glass_radius = frame_radius(&state.config, scale, compact, morph) * scale_factor;
+    // including morph radius, palette tint and the foreground fade. Sync
+    // happens before rasterization so a Composition failure can disable the
+    // material immediately and this same frame falls back to the normal solid
+    // renderer rather than flashing an under-filled pill.
+    let glass_radius = frame_radius(&state.config, scale, compact, morph);
     let glass_fill = pill_fill_bg(state);
     state.backdrop.sync(
         state.hwnd,
@@ -213,8 +189,6 @@ pub(super) fn render_layered(
         state.config.overlay.glass_opacity_alpha(),
         alpha,
     );
-    let content_buf_w = (content_w + inset * 2).max(1);
-    let content_buf_h = (content_h + inset * 2).max(1);
     // Every morph resolves to the expanded pill, so its final body bottom is
     // the rest edge the text rows unveil against (see `row_unveil_alpha`).
     let rest_pill_h = (content_size_of(&state.config, content, false).1 * scale)
@@ -223,7 +197,7 @@ pub(super) fn render_layered(
     // The pill body's current and final bottom edges in buffer coordinates:
     // rows are laid out at their final positions, so anything below the
     // current edge would render outside the still-growing body.
-    let body_bottom = inset + content_h;
+    let body_bottom = inset + height;
     let rest_body_bottom = inset + rest_pill_h;
     // The DIB backing buffer may be larger than the requested frame (dib_for
     // allocates to a generous upper bound and reuses it across animation
@@ -235,8 +209,8 @@ pub(super) fn render_layered(
     // parameter through every pixel-writing function, render into a
     // tightly-packed scratch buffer at the *requested* size instead — the
     // stride `draw_pixels`/`draw_text_pixels` have always assumed — and
-    // blit (or scale, during the bounce) the result into the real DIB at its
-    // real stride right before the GDI call. The scratch buffer is grown
+    // blit the result into the real DIB at its real stride right before the
+    // GDI call. The scratch buffer is grown
     // across frames (and shrunk back below only when an oversized frame
     // inflates it), so after warm-up this performs no per-frame heap
     // allocation, matching the existing `text_scratch` buffer's pattern
@@ -245,7 +219,7 @@ pub(super) fn render_layered(
     let alloc_w = state.dib.as_ref().map(|dib| dib.width).unwrap_or(buf_w) as usize;
     let alloc_h = state.dib.as_ref().map(|dib| dib.height).unwrap_or(buf_h) as usize;
 
-    let needed = content_buf_w as usize * content_buf_h as usize * 4;
+    let needed = buf_w as usize * buf_h as usize * 4;
     let mut scratch = std::mem::take(&mut state.frame_scratch);
     clear_frame_scratch(&mut scratch, needed);
 
@@ -255,8 +229,8 @@ pub(super) fn render_layered(
     // strips. The cache is keyed on every input that can change the static
     // background (see `chrome_cache_key`); a key mismatch rebuilds it.
     let chrome_key = state.chrome_cache_key(
-        content_buf_w as usize,
-        content_buf_h as usize,
+        buf_w as usize,
+        buf_h as usize,
         (scale * 96.0).round() as u32,
         scale,
         compact,
@@ -287,7 +261,7 @@ pub(super) fn render_layered(
                 state,
                 &mut scratch[..needed],
                 content,
-                content_buf_w,
+                buf_w,
                 scale,
                 compact,
                 morph,
@@ -308,8 +282,8 @@ pub(super) fn render_layered(
             state,
             &mut scratch[..needed],
             content,
-            content_buf_w as usize,
-            content_buf_h as usize,
+            buf_w as usize,
+            buf_h as usize,
             scale,
             compact,
             morph,
@@ -319,7 +293,7 @@ pub(super) fn render_layered(
             state,
             &mut scratch[..needed],
             content,
-            content_buf_w,
+            buf_w,
             scale,
             compact,
             morph,
@@ -355,7 +329,7 @@ pub(super) fn render_layered(
                 state,
                 &mut scratch[..needed],
                 content,
-                content_buf_w,
+                buf_w,
                 scale,
                 compact,
                 morph,
@@ -378,10 +352,10 @@ pub(super) fn render_layered(
             .unwrap_or(state.config.appearance.accent_color);
         draw_progress_bar(
             &mut scratch[..needed],
-            content_buf_w as usize,
+            buf_w as usize,
             state.aura_inset as usize,
-            (content_buf_w as usize).saturating_sub(state.aura_inset as usize * 2),
-            (content_buf_h as usize).saturating_sub(state.aura_inset as usize * 2),
+            (buf_w as usize).saturating_sub(state.aura_inset as usize * 2),
+            (buf_h as usize).saturating_sub(state.aura_inset as usize * 2),
             // The bar lives on the rounded bottom edge, so its clip must
             // follow the exact same radius interpolation as the body. Using
             // the static compact/expanded radius here makes the visible bar
@@ -397,8 +371,8 @@ pub(super) fn render_layered(
     state.render_layer = RenderLayer::Full;
     // Record the composed frame's dimensions, so the next in-place content
     // swap can snapshot it for its cross-fade (see `update_content`).
-    state.last_frame_w = content_buf_w as usize;
-    state.last_frame_h = content_buf_h as usize;
+    state.last_frame_w = buf_w as usize;
+    state.last_frame_h = buf_h as usize;
     // The in-place content cross-fade: blend the previous frame into this
     // one. Valid only while both frames are the same static size (Phase
     // Shown with no hover morph or bounce); any change ends the fade here,
@@ -406,15 +380,15 @@ pub(super) fn render_layered(
     let fade_art_size = shown_art_size(state, content);
     if let Some(fade) = &mut state.content_fade {
         let progress = fade_progress(fade);
-        if progress >= 1.0 || fade.from_w != content_buf_w as usize || fade.from_h != content_buf_h as usize {
+        if progress >= 1.0 || fade.from_w != buf_w as usize || fade.from_h != buf_h as usize {
             state.content_fade = None;
         } else {
             let weights = content_transition_weights_at(fade_elapsed(fade));
             blend_content_transition(
                 &mut scratch[..needed],
                 &fade.from,
-                content_buf_w as usize,
-                content_buf_h as usize,
+                buf_w as usize,
+                buf_h as usize,
                 &state.config,
                 fade_art_size,
                 inset as usize,
@@ -431,8 +405,8 @@ pub(super) fn render_layered(
         state,
         &mut scratch[..needed],
         OrbitCometFrame {
-            width: content_buf_w as usize,
-            height: content_buf_h as usize,
+            width: buf_w as usize,
+            height: buf_h as usize,
             inset: inset as usize,
             scale,
             compact,
@@ -458,32 +432,13 @@ pub(super) fn render_layered(
     // (`alloc_w * alloc_h * 4`).
     let dib_len = alloc_w * buf_h as usize * 4;
     let dib_slice = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), dib_len.min(alloc_w * alloc_h * 4)) };
-    if scale_factor == 1.0 {
-        blit_packed_rows(
-            dib_slice,
-            alloc_w * 4,
-            &state.frame_scratch,
-            content_buf_w as usize * 4,
-            content_buf_h as usize,
-        );
-    } else {
-        // The expand's over-bounce: scale the composed final-layout frame into
-        // the window-sized DIB region, so the whole pill scales 1:1. The
-        // on-screen anchor is produced by `placement()` repositioning the
-        // window as the size changes — not by the resample pivot here.
-        scale_frame_about(
-            dib_slice,
-            alloc_w * 4,
-            buf_w as usize,
-            buf_h as usize,
-            &state.frame_scratch,
-            content_buf_w as usize * 4,
-            content_buf_w as usize,
-            content_buf_h as usize,
-            inset as usize,
-            scale_factor,
-        );
-    }
+    blit_packed_rows(
+        dib_slice,
+        alloc_w * 4,
+        &state.frame_scratch,
+        buf_w as usize * 4,
+        buf_h as usize,
+    );
 
     let size = SIZE { cx: buf_w, cy: buf_h };
     let source = POINT { x: 0, y: 0 };
@@ -571,80 +526,6 @@ pub(super) fn blit_packed_rows(dst: &mut [u8], dst_stride_bytes: usize, src: &[u
         let src_off = row * row_bytes;
         let dst_off = row * dst_stride_bytes;
         dst[dst_off..dst_off + row_bytes].copy_from_slice(&src[src_off..src_off + row_bytes]);
-    }
-}
-
-/// Whether the over-bounce needs a bilinear resample. Inside two percent of
-/// rest size the resample costs a full destination-sized four-tap pass for a
-/// sub-pixel/one-pixel visual difference; render directly at the current window
-/// dimensions instead. This is intentionally a visually-equivalent threshold,
-/// not a pixel-identity claim.
-pub(super) fn scale_frame_needs_resample(scale: f32) -> bool {
-    (scale - 1.0).abs() >= 0.02
-}
-
-/// Uniformly scales the composed frame into the window-sized DIB region, so the
-/// whole pill — body, aura, rows, art, icon — grows and shrinks 1:1. The pivot
-/// is the content's top-left corner (`inset`, `inset`): the resample is
-/// scale-about-corner and the on-screen anchor is produced entirely by
-/// `placement()` repositioning the window top-left as the size changes
-/// (see `fullscreen.rs::placement`). Pure and GDI-free so it can be unit
-/// tested directly.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn scale_frame_about(
-    dst: &mut [u8],
-    dst_stride: usize,
-    dst_w: usize,
-    dst_h: usize,
-    src: &[u8],
-    src_stride: usize,
-    src_w: usize,
-    src_h: usize,
-    inset: usize,
-    scale: f32,
-) {
-    let inset_f = inset as f32;
-    for y in 0..dst_h {
-        let sy = inset_f + (y as f32 - inset_f) / scale;
-        for x in 0..dst_w {
-            let sx = inset_f + (x as f32 - inset_f) / scale;
-            let off = y * dst_stride + x * 4;
-            if sx < 0.0 || sy < 0.0 || sx >= src_w as f32 || sy >= src_h as f32 {
-                dst[off..off + 4].fill(0);
-                continue;
-            }
-            let x0 = sx as usize;
-            let y0 = sy as usize;
-            let x1 = (x0 + 1).min(src_w - 1);
-            let y1 = (y0 + 1).min(src_h - 1);
-            let fx = sx - x0 as f32;
-            let fy = sy - y0 as f32;
-            let p00 = y0 * src_stride + x0 * 4;
-            let p10 = y0 * src_stride + x1 * 4;
-            let p01 = y1 * src_stride + x0 * 4;
-            let p11 = y1 * src_stride + x1 * 4;
-            let blend = |a: u8, b: u8, f: f32| (a as f32 + (b as f32 - a as f32) * f).round() as u8;
-            let b = blend(blend(src[p00], src[p10], fx), blend(src[p01], src[p11], fx), fy);
-            let g = blend(
-                blend(src[p00 + 1], src[p10 + 1], fx),
-                blend(src[p01 + 1], src[p11 + 1], fx),
-                fy,
-            );
-            let r = blend(
-                blend(src[p00 + 2], src[p10 + 2], fx),
-                blend(src[p01 + 2], src[p11 + 2], fx),
-                fy,
-            );
-            let a = blend(
-                blend(src[p00 + 3], src[p10 + 3], fx),
-                blend(src[p01 + 3], src[p11 + 3], fx),
-                fy,
-            );
-            dst[off] = b;
-            dst[off + 1] = g;
-            dst[off + 2] = r;
-            dst[off + 3] = a;
-        }
     }
 }
 
@@ -1519,8 +1400,7 @@ pub(super) fn draw_art_scaled(
     // bilinear-averaging straight RGB across a transparent neighbor bleeds
     // that neighbor's zero RGB into the result — a dark fringe just inside
     // the rounded mask on downscaled art. Premultiply, filter, then
-    // un-premultiply, matching the premultiplied filtering the over-bounce
-    // resample performs.
+    // un-premultiply.
     let premultiply = |p: usize| -> [f32; 4] {
         let a = art[p + 3] as f32;
         [
@@ -5048,16 +4928,6 @@ mod tests {
                     || out == [0, 0, 0, 255],
                 "ensure_contrast failed to reach 4.5 for {text:?} on {bg:?} -> {out:?}"
             );
-        }
-    }
-    #[cfg(test)]
-    mod scale_bypass_tests {
-        use super::*;
-        #[test]
-        fn near_rest_scale_skips_resample() {
-            assert!(!scale_frame_needs_resample(1.0));
-            assert!(!scale_frame_needs_resample(1.019));
-            assert!(scale_frame_needs_resample(1.021));
         }
     }
 }

@@ -1,6 +1,6 @@
 //! Morph springs, hover decisions and pill geometry.
 
-use super::{BOUNCE_OVER, EXPAND_SPRING_PEAK, LEAVE_DEBOUNCE, MORPH_LAG, ROW_HEIGHT};
+use super::{LEAVE_DEBOUNCE, MORPH_LAG, ROW_HEIGHT};
 use crate::config::Config;
 use crate::events::{ARTWORK_DECODE, MediaEvent};
 use std::time::{Duration, Instant};
@@ -164,86 +164,24 @@ pub(super) fn content_size_of(config: &Config, content: &MediaEvent, compact: bo
 /// The shown content's pixel size for one frame at `dpi`: the hover morph's
 /// size while one is in flight (progress supplied by the caller — the render
 /// path has it precomputed from the tick), else the entrance/exit leg's
-/// size, else the applied layout's size — with the hover expand's
-/// over-bounce scale applied. The collapse legs never rescale the frame
-/// (see `bounce_scale`). Single source shared by the render path and the
-/// hover hitbox, so the visible window and the cursor hitbox can never
-/// drift apart. Returns the size plus the bounce scale, which the upload
-/// path needs for the frame resample.
+/// size, else the applied layout's size. Single source shared by the render
+/// path and the hover hitbox, so the visible window and the cursor hitbox
+/// can never drift apart.
 pub(super) fn frame_content_size(
     config: &Config,
     content: &MediaEvent,
     compact: bool,
-    hover: Option<(&HoverExpand, MorphProgress)>,
-    frame_morph: Option<MorphProgress>,
-    phase_collapsing: bool,
+    morph: Option<MorphProgress>,
     dpi: f32,
-) -> (i32, i32, f32) {
-    let (logical_width, logical_height, morph_progress, direction) = match hover {
-        Some((hover, progress)) => {
-            let size = morph_size(config, content, progress);
-            (size.0, size.1, progress, hover.direction)
-        }
-        None => {
-            let direction = if phase_collapsing {
-                MorphDirection::Collapse
-            } else {
-                MorphDirection::Expand
-            };
-            match frame_morph {
-                Some(progress) => {
-                    let size = morph_size(config, content, progress);
-                    (size.0, size.1, progress, direction)
-                }
-                None => {
-                    let size = content_size_of(config, content, compact);
-                    (
-                        size.0,
-                        size.1,
-                        MorphProgress {
-                            width: 0.0,
-                            height: 0.0,
-                        },
-                        direction,
-                    )
-                }
-            }
-        }
-    };
-    // Only the expand's over-bounce scales the frame. The entrance is a plain
-    // grow with no landing motion, and a frame scale on top would deform the
-    // artwork and glass. The collapse legs (the hover return and the exit
-    // shrink) land on the critically damped spring, which reaches compact
-    // monotonically: a frame scale there would squeeze the finished compact
-    // bar narrower and back after it has already landed, reading as a lateral
-    // wobble on a static pill. The entrance is the only expand leg with no
-    // hover morph, an active frame morph and no collapse phase.
-    let entrance = hover.is_none() && frame_morph.is_some() && !phase_collapsing;
-    let scale_factor = if entrance || direction == MorphDirection::Collapse {
-        1.0
-    } else {
-        bounce_scale(morph_progress)
+) -> (i32, i32) {
+    let (logical_width, logical_height) = match morph {
+        Some(progress) => morph_size(config, content, progress),
+        None => content_size_of(config, content, compact),
     };
     (
-        (logical_width * scale_factor * dpi).round().max(1.0) as i32,
-        (logical_height * scale_factor * dpi).round().max(1.0) as i32,
-        scale_factor,
+        (logical_width * dpi).round().max(1.0) as i32,
+        (logical_height * dpi).round().max(1.0) as i32,
     )
-}
-
-/// The whole-pill over-bounce of the hover expand, as a pure function of the
-/// leg's progress — there is no appended phase, so the bounce starts the
-/// instant the size completes and there is never a still pause before it.
-/// Exactly 1.0 whenever the spring is inside its endpoints (and again at the
-/// pinned end), so the window and content hand off to the steady frame at
-/// the final size. The expand rides the spring's own overshoot past 1.0,
-/// normalized to peak at (1 + `BOUNCE_OVER`) when the spring peaks, so the
-/// bounce reads as momentum against the growth. Only the expand uses it: the
-/// collapse legs land on the critically damped spring and never rescale the
-/// frame (see `frame_content_size`).
-pub(super) fn bounce_scale(progress: MorphProgress) -> f32 {
-    let excess = ((progress.width - 1.0) / (EXPAND_SPRING_PEAK - 1.0)).clamp(0.0, 1.0);
-    1.0 + BOUNCE_OVER * excess
 }
 
 /// Duration of one hover-morph leg. The expand leg gets the full animation
@@ -251,9 +189,8 @@ pub(super) fn bounce_scale(progress: MorphProgress) -> f32 {
 /// collapse leg runs shorter at 4/5: a confident close that still gives the
 /// critically damped return time to decelerate into compact instead of
 /// stopping dead. Shared by the completion check in `tick` and the progress
-/// curve, so a leg always settles exactly when its animation is done. The
-/// expand's over-bounce is not appended: it rides the spring's own
-/// overshoot (see `bounce_scale`), so the leg duration is the spring
+/// curve, so a leg always settles exactly when its animation is done. There
+/// is no appended landing phase: the expand leg is exactly the spring
 /// duration.
 pub(super) fn morph_duration(config: &Config, direction: MorphDirection) -> Duration {
     match direction {
@@ -265,9 +202,8 @@ pub(super) fn morph_duration(config: &Config, direction: MorphDirection) -> Dura
 /// Current hover-morph progress, per axis (see `MorphProgress`): 0 =
 /// compact, 1 = expanded. The expand leg runs the springy `spring_expand`
 /// curve on the leading width axis — it may pass 1.0 mid-flight, which
-/// `morph_size`'s geometry clamp contains, so the bounce reads as a quick
-/// settle without the pill ever exceeding the expanded size — while the
-/// height chases it with `MORPH_LAG` of delay. The collapse leg is the
+/// `morph_size`'s geometry clamp contains, so the pill never exceeds the
+/// expanded size — while the height chases it with `MORPH_LAG` of delay. The collapse leg is the
 /// mirrored release spring: the width starts from the progress it reversed
 /// at, seeded with the expand leg's velocity there (see `reversal_seed`),
 /// and the height continues the same motion delayed, so nothing kinks — the
@@ -362,9 +298,7 @@ pub(super) fn morph_size(config: &Config, content: &MediaEvent, progress: MorphP
 /// The pill's corner radius during a morph: the compact and expanded radii
 /// lerped by the leading (width) axis's progress, so the corner curvature
 /// follows the silhouette the eye is tracking. Clamped between both
-/// endpoints; the expand's whole-pill over-bounce scales the rendered frame
-/// as a whole (`render_layered`), so the corners ride it without this lerp
-/// overshooting.
+/// endpoints, so the eased spring's overshoot never over-rounds the corners.
 pub(super) fn morph_radius(compact_radius: f32, expanded_radius: f32, progress: MorphProgress) -> f32 {
     let p = progress.width.clamp(0.0, 1.0);
     compact_radius + (expanded_radius - compact_radius) * p
@@ -938,10 +872,11 @@ pub(super) fn spring_expand(t: f32) -> f32 {
 }
 
 /// The entrance grow spring: the card opens from its compact shape into the
-/// expanded layout with a soft iOS/ColorOS-style bounce. ζ=0.7 keeps the
-/// overshoot at ~5 % — clearly bouncy, never a wobble — with the peak around
-/// half the leg and the residual below 1 % at the end. Unlike the hover
-/// morph, this overshoot is *shown* (see `grow_size`).
+/// expanded layout. ζ=0.7 puts the peak around half the leg and the residual
+/// below 1 % at the end. The geometry clamps the overshoot exactly as it
+/// does the hover morph's, so the card never exceeds the expanded layout:
+/// the spring's shape supplies the decelerating arrival, not a visible
+/// bounce past the endpoint.
 pub(super) const ENTRANCE_GROW: Spring = Spring {
     zeta: 0.7,
     omega: 2.8 * std::f32::consts::PI,

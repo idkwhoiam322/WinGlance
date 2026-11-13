@@ -72,8 +72,8 @@ const CONTENT_FADE_DURATION: Duration = Duration::from_millis(200);
 /// pixels) blends into the new content's frames over `CONTENT_FADE_DURATION`,
 /// so a track swap reads as a dissolve instead of a hard cut. Only valid
 /// while the pill renders the same static frame size (Phase::Shown, no hover
-/// morph, no bounce); `render_layered` ends the fade the moment any of those
-/// change, and the next frame renders the new content plainly.
+/// morph); `render_layered` ends the fade the moment either changes, and the
+/// next frame renders the new content plainly.
 struct ContentFade {
     /// When the fade started.
     start: Instant,
@@ -113,19 +113,6 @@ const REVERSAL_MIN_PROGRESS: f32 = 0.05;
 /// detaches from the width.
 const MORPH_LAG: f32 = 0.12;
 
-/// The whole-pill over-bounce of the hover expand: after the size spring
-/// passes its endpoint, the entire pill scales about its anchor past the
-/// final size and back (1 -> 1.05 -> 1), so the bounce reads as one 1:1 card
-/// settling instead of per-element overshoots. Only the hover expand uses it:
-/// the entrance is a plain grow and the collapse legs land on the critically
-/// damped spring, so neither rescales the frame. The amplitude is the first
-/// tuning knob if the bounce reads too weak or too wild.
-const BOUNCE_OVER: f32 = 0.05;
-/// The expand spring's peak progress (ζ = 0.7, 2.8π, from rest): the
-/// bounce's excess is normalized against it, so the over-bounce peaks at
-/// exactly `BOUNCE_OVER` when the spring peaks. Pinned by
-/// `spring_expand_overshoots_then_settles_exactly`.
-const EXPAND_SPRING_PEAK: f32 = 1.045988;
 /// Tick period while the pill is fully static (no animation, no marquee
 /// scrolling). The dismiss countdown and hover polling do not need frame
 /// rate; the refresh-rate timer is restored the moment the pill animates or
@@ -3872,26 +3859,10 @@ impl OverlayState {
         // window (a clip-reveal); the anchor stays the compact position, so
         // the pill grows in place. The entrance/exit grow uses the same
         // reveal. Every other frame uses the plain size of the applied
-        // layout.
-        // The expand's over-bounce scale rides the spring itself and
-        // multiplies the size (window and hitbox alike) — see
-        // `frame_content_size`, the single source shared with the hover
-        // hitbox so the visible window and the cursor hitbox can never drift
-        // apart.
-        let (width, height, scale_factor) = frame_content_size(
-            &self.config,
-            &content,
-            compact,
-            self.hover_expand.as_ref().map(|hover| {
-                (
-                    hover,
-                    hover_progress_now.expect("hover morph present implies a progress"),
-                )
-            }),
-            frame.morph,
-            matches!(self.phase, Phase::Collapsing(_)),
-            dpi,
-        );
+        // layout. `morph` is the single resolved progress, shared with the
+        // hover hitbox (`content_size_at`) so the visible window and the
+        // cursor hitbox can never drift apart.
+        let (width, height) = frame_content_size(&self.config, &content, compact, morph, dpi);
         self.aura_inset = (AURA_HALO_LOGICAL * dpi).round() as i32;
         // A genuine fullscreen foreground window on the target monitor collapses
         // the work area to the full `rcMonitor`; otherwise the pill anchors
@@ -3911,7 +3882,6 @@ impl OverlayState {
             // flight (`compact` is derived from the same `morph`).
             compact && morph.is_none(),
             morph,
-            scale_factor,
             orbit_angle,
         );
         self.content = Some(content);
@@ -4535,25 +4505,24 @@ impl OverlayState {
     }
 
     /// The shown content's pixel size at an explicit scale (logical × `dpi`),
-    /// tracking the active morph and the settle bounce so the hitbox matches
-    /// the visible pill. Pure geometry — the caller resolves the DPI. The
-    /// size itself comes from `frame_content_size`, the same source the
-    /// render path uses.
+    /// tracking the active morph so the hitbox matches the visible pill. Pure
+    /// geometry — the caller resolves the DPI. The size itself comes from
+    /// `frame_content_size`, the same source the render path uses.
     fn content_size_at(&self, dpi: f32) -> Option<(i32, i32)> {
         let content = self.content.as_ref()?;
         let frame = self.frame();
-        let (width, height, _) = frame_content_size(
+        let morph = self
+            .hover_expand
+            .as_ref()
+            .map(|morph| hover_progress(morph, &self.config))
+            .or(frame.morph);
+        Some(frame_content_size(
             &self.config,
             content,
             self.layout == LayoutMode::Compact,
-            self.hover_expand
-                .as_ref()
-                .map(|morph| (morph, hover_progress(morph, &self.config))),
-            frame.morph,
-            matches!(self.phase, Phase::Collapsing(_)),
+            morph,
             dpi,
-        );
-        Some((width, height))
+        ))
     }
 
     /// Shows a short sample when the pill is currently hidden, so a settings
@@ -5055,18 +5024,18 @@ mod tests {
     }
 
     use super::morph::{
-        EXPAND_SPRING, animation_duration_with, art_edge_gate, art_tile_for_height, bounce_scale, compact_alpha,
-        compact_metrics, compact_size, compact_title_viewport, content_size, content_size_of, dim_color,
-        expanded_alpha, lag_progress, morph_art_tile, morph_icon_pos, morph_radius, morph_size, morph_symbol_pos,
-        morph_title_band, row_unveil_alpha, shrink_art_tile_to_height, spring_expand, square_art_tile,
+        EXPAND_SPRING, animation_duration_with, art_edge_gate, art_tile_for_height, compact_alpha, compact_metrics,
+        compact_size, compact_title_viewport, content_size, content_size_of, dim_color, expanded_alpha, lag_progress,
+        morph_art_tile, morph_icon_pos, morph_radius, morph_size, morph_symbol_pos, morph_title_band, row_unveil_alpha,
+        shrink_art_tile_to_height, spring_expand, square_art_tile,
     };
     use super::render::{
         FILL_TINT_WEIGHT, RenderLayer, blend_frames, blit_packed_rows, circle_coverage, clear_frame_scratch,
         clock_icon_coverage, composite_marquee_strip, contrast_ratio, draw_aura, draw_clock_icon_pixels, draw_comet,
         draw_compact_pill, draw_icon_scaled, draw_pixels, draw_symbol_pixels, draw_text_line_pixels, draw_text_pixels,
         edge_fade_factor, muted_accent, playback_state_for_track, round_rect_coverage, round_rect_coverage_fast,
-        round_rect_coverage_supersampled, rounded_triangle_coverage, scale_frame_about, shrink_frame_scratch,
-        steady_art_w_for_content, tinted_fill,
+        round_rect_coverage_supersampled, rounded_triangle_coverage, shrink_frame_scratch, steady_art_w_for_content,
+        tinted_fill,
     };
     use crate::events::{ARTWORK_DECODE, PlaybackType};
     use std::ptr::null_mut;
@@ -10438,10 +10407,7 @@ mod tests {
     fn morph_radius_lerps_between_the_two_radii() {
         // The radius morphs continuously between the compact and expanded
         // radii on the leading (width) axis, clamped so the eased spring can
-        // never render the shape over-rounded or pinched. The expand's
-        // whole-pill over-bounce scales the composed frame as a whole (see
-        // `scale_frame_about`), so the corners ride it without this lerp
-        // overshooting.
+        // never render the shape over-rounded or pinched.
         let (compact_r, expanded_r) = (8.0, 16.0);
         assert_eq!(
             morph_radius(
@@ -10921,8 +10887,8 @@ mod tests {
             width,
             scale,
             MorphProgress {
-                width: EXPAND_SPRING_PEAK,
-                height: EXPAND_SPRING_PEAK,
+                width: 1.05,
+                height: 1.05,
             },
         );
         assert_eq!(overshoot, expanded, "the expand peak must clamp to the expanded band");
@@ -11134,122 +11100,6 @@ mod tests {
                 "the edge gate must not fade the art at t={t}"
             );
         }
-    }
-
-    #[test]
-    fn bounce_scale_is_exactly_one_outside_the_expand_overshoot() {
-        // The whole-pill over-bounce, driven by the expand spring's progress
-        // itself: exactly 1.0 whenever the spring is inside its endpoints
-        // (and at the pinned end), and exactly 1 + BOUNCE_OVER at the
-        // spring's peak, clamped beyond it. Only the expand calls it; the
-        // collapse legs land on the critically damped spring, so the
-        // finished compact pill is never rescaled.
-        let at = |width: f32| MorphProgress { width, height: 0.0 };
-        assert_eq!(bounce_scale(at(0.0)), 1.0);
-        assert_eq!(bounce_scale(at(0.5)), 1.0);
-        assert_eq!(bounce_scale(at(1.0)), 1.0);
-        assert!(
-            (bounce_scale(at(EXPAND_SPRING_PEAK)) - (1.0 + BOUNCE_OVER)).abs() < 1e-5,
-            "the expand must peak at 1 + BOUNCE_OVER, got {}",
-            bounce_scale(at(EXPAND_SPRING_PEAK))
-        );
-        assert_eq!(bounce_scale(at(1.3)), 1.0 + BOUNCE_OVER);
-    }
-
-    #[test]
-    fn frame_content_size_rescales_only_the_hover_expand() {
-        // The whole-pill over-bounce belongs to the hover expand alone. The
-        // entrance is a plain grow, and both collapse legs — the hover return
-        // and the exit shrink — land on the critically damped spring, so
-        // their frames must never be rescaled: the finished compact bar must
-        // not squeeze narrower and back after it has already landed.
-        let config = Config::default();
-        let content = MediaEvent::TrackChanged(TrackInfo {
-            source_app: "youtube-music".into(),
-            title: "A reasonably long title".into(),
-            ..TrackInfo::default()
-        });
-        let dpi = 1.0;
-        let progress = MorphProgress {
-            width: 0.5,
-            height: 0.4,
-        };
-        let hover_collapse = HoverExpand {
-            start: Instant::now(),
-            direction: MorphDirection::Collapse,
-            from: 1.0,
-            velocity: 0.0,
-            done: false,
-        };
-        let (_, _, scale) = frame_content_size(
-            &config,
-            &content,
-            true,
-            Some((&hover_collapse, progress)),
-            None,
-            false,
-            dpi,
-        );
-        assert_eq!(scale, 1.0, "the hover collapse must not rescale the frame");
-        // The exit shrink: an active frame morph while the phase collapses.
-        let (_, _, scale) = frame_content_size(&config, &content, true, None, Some(progress), true, dpi);
-        assert_eq!(scale, 1.0, "the exit shrink must not rescale the frame");
-        // The entrance: an active frame morph outside the collapse phase.
-        let (_, _, scale) = frame_content_size(&config, &content, false, None, Some(progress), false, dpi);
-        assert_eq!(scale, 1.0, "the entrance must not rescale the frame");
-        // The hover expand keeps the over-bounce at the spring's peak, and
-        // the reported size is the logical size times that scale.
-        let peak = MorphProgress {
-            width: EXPAND_SPRING_PEAK,
-            height: EXPAND_SPRING_PEAK,
-        };
-        let hover_expand = HoverExpand {
-            start: Instant::now(),
-            direction: MorphDirection::Expand,
-            from: 0.0,
-            velocity: 0.0,
-            done: false,
-        };
-        let (width, height, scale) =
-            frame_content_size(&config, &content, true, Some((&hover_expand, peak)), None, false, dpi);
-        assert!(
-            (scale - (1.0 + BOUNCE_OVER)).abs() < 1e-5,
-            "the hover expand must keep the over-bounce, got {scale}"
-        );
-        let (logical_w, logical_h) = morph_size(&config, &content, peak);
-        assert_eq!(width, (logical_w * scale).round() as i32);
-        assert_eq!(height, (logical_h * scale).round() as i32);
-    }
-
-    #[test]
-    fn scale_frame_about_is_a_uniform_scale_about_the_content_corner() {
-        // A 4x4 src with one solid premultiplied pixel; scaling by 0.5 about
-        // the content corner (inset 0) must map the src's center pixel (2, 2)
-        // to the dst's center pixel (1, 1) — the shrink pulls everything toward
-        // the top-left corner — with every other dst pixel transparent. The
-        // function has no anchor parameter (the on-screen anchor is produced by
-        // `placement()` repositioning the window), so the result must be
-        // identical for any hypothetical anchor value.
-        let src_w = 4usize;
-        let src_h = 4usize;
-        let mut src = vec![0u8; src_w * src_h * 4];
-        // Solid red, fully opaque, at the src's center pixel (2, 2).
-        let p = (2 * src_w + 2) * 4;
-        src[p..p + 4].copy_from_slice(&[0, 0, 255, 255]);
-        let dst_w = 2usize;
-        let dst_h = 2usize;
-        let mut dst = vec![0u8; dst_w * dst_h * 4];
-        scale_frame_about(&mut dst, dst_w * 4, dst_w, dst_h, &src, src_w * 4, src_w, src_h, 0, 0.5);
-        // The dst's center pixel (1, 1) samples the src's center exactly.
-        let q = (dst_w + 1) * 4;
-        assert_eq!(
-            &dst[q..q + 4],
-            &[0, 0, 255, 255],
-            "the scaled pixel must land at the dst center"
-        );
-        // The dst's top-left pixel samples the src's top-left area, which is
-        // transparent.
-        assert_eq!(&dst[0..4], &[0, 0, 0, 0], "the rest of the dst stays transparent");
     }
 
     #[test]
@@ -12400,8 +12250,10 @@ mod tests {
             assert!((0.0..=1.3).contains(v), "spring out of range: {v}");
         }
         // The curve crosses 1.0 exactly twice: up into the overshoot and down
-        // into the settle. One visible bounce, then a stable expanded state —
-        // no repeated wobble (the next oscillation would land past the leg).
+        // into the settle. One overshoot, then a stable expanded state — no
+        // repeated wobble (the next oscillation would land past the leg). The
+        // geometry clamp hides the overshoot; the curve itself still peaks
+        // exactly once.
         let crossings = samples.windows(2).filter(|w| (w[0] - 1.0) * (w[1] - 1.0) < 0.0).count();
         assert_eq!(crossings, 2, "the spring must overshoot once and settle once");
         // The attack is fast: well past half size within the first third.

@@ -429,17 +429,15 @@ hover morph — runs the same damped-oscillator model. A `Spring` is a damped
 harmonic oscillator (damping ratio ζ, angular frequency ω) whose closed-form
 response is evaluated at normalized leg time. `value_at` pins the endpoint:
 at or past the leg end the curve is exactly 1.0, so the resting pill always
-renders at the exact compact/expanded size, never a hair short. The renderers clamp the curve into the endpoint interval, so the expand
-spring's ~5 % overshoot (ζ = 0.7, 2.8π) never reaches the hover morph's
-geometry, and the traveling title band clamps each axis the same way, so the
-text can never run past its final band and come back. The hover expand also
-scales the rendered pill as a whole (`BOUNCE_OVER` past the endpoint), so
-the bounce reads as one 1:1 card settling instead of per-element overshoots.
-Neither the entrance nor the collapse legs do: the entrance is a plain grow,
-and the collapse spring is critically damped
-(ζ = 1), so the return is monotonic — it decelerates into the compact size
-and pins there, with no undershoot below compact and therefore no squeeze of
-the finished pill. An under-damped return would reach compact early and then
+renders at the exact compact/expanded size, never a hair short. The
+renderers clamp the curve into the endpoint interval, so the expand spring's
+~5 % overshoot (ζ = 0.7, 2.8π) never reaches the hover morph's geometry, and
+the traveling title band clamps each axis the same way, so the text can
+never run past its final band and come back. The entrance is a plain grow
+with the same clamp, and the collapse spring is critically damped (ζ = 1),
+so the return is monotonic — it decelerates into the compact size and pins
+there, with no undershoot below compact and therefore no squeeze of the
+finished pill. An under-damped return would reach compact early and then
 keep shrinking and recover; on the static compact bar the width is the
 visible axis, so that reversal reads as a lateral wobble rather than
 momentum. The collapse leg runs 4/5 of the entrance duration.
