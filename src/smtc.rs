@@ -1738,6 +1738,20 @@ impl ListenerState {
         let stale_dropped = self.hydrate_refresh_track(session, &mut merged, read_artwork);
         let (mut emit, artwork_lost) = emit_track(prev, &merged, read_artwork);
         let placeholder = is_placeholder_like(&merged);
+        // One diagnostic per track identity: a source that keeps firing
+        // events while publishing no thumbnail would otherwise repeat this on
+        // every read. Genuine read failures log their own error line; this
+        // line explains why the track is shown without a cover.
+        if read_artwork
+            && !placeholder
+            && merged.artwork.is_none()
+            && (prev.title != merged.title || prev.artist != merged.artist)
+        {
+            debug!(
+                "thumbnail unavailable | title=\"{}\" | artist=\"{}\" | source={}",
+                merged.title, merged.artist, merged.source_app
+            );
+        }
         if first_read_counts_toward_churn(is_first_read, &merged) {
             self.record_churn(&merged.source_app);
         }
@@ -4687,10 +4701,10 @@ impl std::error::Error for AsyncReadTimeout {}
 
 /// Whether an error marks a wedged async read (an `AsyncReadTimeout`)
 /// rather than a transient failure. Drives the per-source exclusion: only
-/// timeouts exclude; an RPC-unavailable session, a failed `Thumbnail()` or
-/// a `Size()` rejection all stay retryable. `downcast_ref` searches the
-/// whole error structure, so the marker is found even under the contexts
-/// `read_thumbnail_from` wraps it in.
+/// timeouts exclude; an RPC-unavailable session, a genuine `Thumbnail()`
+/// failure or a `Size()` rejection all stay retryable. `downcast_ref`
+/// searches the whole error structure, so the marker is found even under
+/// the contexts `read_thumbnail_from` wraps it in.
 fn is_wait_timeout(error: &anyhow::Error) -> bool {
     error.downcast_ref::<AsyncReadTimeout>().is_some()
 }
@@ -4698,10 +4712,24 @@ fn is_wait_timeout(error: &anyhow::Error) -> bool {
 fn read_thumbnail(
     properties: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties,
 ) -> Result<Option<Vec<u8>>> {
-    let reference = properties
-        .Thumbnail()
-        .map_err(|e| anyhow::Error::new(e).context("Thumbnail failed"))?;
+    let reference = match properties.Thumbnail() {
+        Ok(reference) => reference,
+        // WinRT returns S_OK with a null reference when the source has not
+        // published a thumbnail. windows-rs surfaces that as its "empty"
+        // error, which displays the misleading "The operation completed
+        // successfully. (0x00000000)". It is an absent property, not a
+        // failed read, and an immediate retry cannot change it.
+        Err(error) if is_missing_thumbnail_reference(&error) => return Ok(None),
+        Err(error) => return Err(anyhow::Error::new(error).context("Thumbnail failed")),
+    };
     read_thumbnail_from(&reference, Some(READ_ASYNC_TIMEOUT))
+}
+
+/// Whether `Thumbnail()` failed because the source published no thumbnail
+/// reference. windows-rs represents a null WinRT return as `Error::empty()`,
+/// which reports `HRESULT(0)`; every real failure carries a non-zero code.
+fn is_missing_thumbnail_reference(error: &windows::core::Error) -> bool {
+    error.code() == windows::core::HRESULT(0)
 }
 
 /// Reads the artwork with its single retry: attempt 1, and on a transient
@@ -5711,6 +5739,18 @@ mod tests {
         let wrapped =
             anyhow::Error::new(windows::core::Error::from(HRESULT(0x8007_06BAu32 as i32))).context("Thumbnail failed");
         assert!(is_session_gone(&wrapped));
+    }
+
+    #[test]
+    fn missing_thumbnail_reference_is_distinct_from_a_read_failure() {
+        use windows::core::HRESULT;
+        // A source that does not publish a thumbnail returns S_OK with a
+        // null pointer, which windows-rs represents as `Error::empty()`.
+        // Treating it as a retryable read failure produced the misleading
+        // "The operation completed successfully. (0x00000000)" log.
+        assert!(is_missing_thumbnail_reference(&windows::core::Error::empty()));
+        let rpc = windows::core::Error::from(HRESULT(0x8007_06BAu32 as i32));
+        assert!(!is_missing_thumbnail_reference(&rpc));
     }
 
     #[test]
