@@ -4803,15 +4803,20 @@ fn non_empty(value: String, fallback: &str) -> String {
 fn source_app_label(value: &str) -> String {
     let value = value.rsplit('!').next().unwrap_or(value);
     let value = value.split('_').next().unwrap_or(value);
-    let value = if value.contains('.') {
-        value.rsplit('.').next().unwrap_or(value)
-    } else {
-        value
-    };
+    let mut segments = value.rsplit('.');
+    let mut name = segments.next().unwrap_or(value);
+    // `.Desktop` is a packaging suffix, not an app name (Nucleus registers
+    // unpackaged apps as `<Name>.Desktop`). Taking the last segment would
+    // label Metrolist as "Desktop" in the picker, the pill and the logs.
+    if name.eq_ignore_ascii_case("desktop")
+        && let Some(previous) = segments.next().filter(|segment| !segment.is_empty())
+    {
+        name = previous;
+    }
     // Same display normalization every other field gets: a hostile AUMID must
     // not smuggle control characters or unbounded length into the label
     // as well.
-    cap_meta(non_empty(value.to_string(), "Media"))
+    cap_meta(non_empty(name.to_string(), "Media"))
 }
 
 /// Normalizes a string for fuzzy matching against AUMIDs and derived labels.
@@ -5029,6 +5034,17 @@ mod tests {
         assert_eq!(source_app_label(""), "Media");
         assert_eq!(source_app_label("com.github.th-ch.youtube-music"), "youtube-music");
         assert_eq!(source_app_label("com.riotgames.RiotGames.RiotClient"), "RiotClient");
+    }
+
+    #[test]
+    fn source_app_label_skips_a_desktop_packaging_suffix() {
+        // Nucleus registers unpackaged apps as `<Name>.Desktop`; the suffix
+        // is packaging, not the app name, so the picker and the pill must not
+        // show "Desktop" for Metrolist.
+        assert_eq!(source_app_label("Metrolist.Desktop"), "Metrolist");
+        assert_eq!(source_app_label("com.metrolist.desktop"), "metrolist");
+        // A bare "desktop" has no app segment to fall back to.
+        assert_eq!(source_app_label("Desktop"), "Desktop");
     }
 
     #[test]
