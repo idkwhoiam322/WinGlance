@@ -1,4 +1,4 @@
-use chrono::Local;
+use crate::localtime::now_rfc3339;
 use log::{LevelFilter, Log, Metadata, Record};
 use std::collections::HashMap;
 use std::fs::File;
@@ -34,7 +34,7 @@ fn open_live_log(live_path: &Path, preserve: bool) -> std::io::Result<(File, u64
     if preserve {
         let boundary = format!(
             "===== restarted via the Settings 'Restart app' action at {} =====\n",
-            Local::now().to_rfc3339()
+            now_rfc3339()
         );
         let existing = file.metadata()?.len();
         if live_log_can_append(existing, boundary.len()) {
@@ -172,7 +172,7 @@ impl Log for FileLogger {
         }
         let line = format!(
             "{} [{:<5}] {}: {}\n",
-            Local::now().to_rfc3339(),
+            now_rfc3339(),
             record.level(),
             record.target(),
             record.args()

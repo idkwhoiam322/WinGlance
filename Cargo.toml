@@ -68,11 +68,13 @@ windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 anyhow = "1.0"
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
 dirs = "5.0"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 log = "0.4"
 serde = { version = "1.0", features = ["derive"] }
+# Local wall-clock formatting for log prefixes, restart markers and history
+# rows. `time` replaces `chrono`, which is unmaintained (RUSTSEC-2026-0543).
+time = { version = "0.3", features = ["formatting", "local-offset"] }
 toml = "0.8"
 
 [build-dependencies]

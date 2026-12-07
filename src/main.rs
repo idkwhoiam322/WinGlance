@@ -7,6 +7,7 @@ mod duration_dialog;
 mod events;
 mod gdi;
 mod icon;
+mod localtime;
 mod logging;
 mod main_window;
 mod overlay;
@@ -18,9 +19,9 @@ mod winapi;
 mod winutil;
 
 use crate::config::Config;
+use crate::localtime::now_rfc3339;
 use crate::winapi::post_message;
 use anyhow::Result;
-use chrono::Local;
 use log::{debug, error, info, warn};
 use std::collections::VecDeque;
 use std::env;
@@ -338,7 +339,7 @@ fn install_panic_hook() {
         // Wall-clock timestamp so a record correlates with the live log's
         // sessions (the vectored handler records uptime-ms instead — it
         // must stay allocation-free).
-        let message = format!("PANIC {} {payload} at {location}\n", Local::now().to_rfc3339());
+        let message = format!("PANIC {} {payload} at {location}\n", now_rfc3339());
         // One shared accounting path with the vectored handler: the
         // retained handle advances the shared cap counter, so the two
         // writers can never desync (see `crash_log_append`).

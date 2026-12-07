@@ -5,6 +5,7 @@ use crate::events::{
     TOGGLE_MSG, TrackInfo, media_event_into_owned,
 };
 use crate::gdi::{FontProvider, draw_string};
+use crate::localtime::{format_hms, local_now};
 use crate::overlay::{
     EventQueue, OverlayPos, enumerate_displays_cached, invalidate_display_cache, preview_settings_change,
     set_capture_exclusion, set_dismiss_on_hover, set_duration, set_expand_compact_on_hover, set_fade_persistent_pill,
@@ -20,7 +21,6 @@ use crate::winapi::{
 };
 use crate::winutil::{StateClaim, release_window_state, set_window_state, wide, window_state};
 use anyhow::{Context, Result};
-use chrono::{DateTime, Local};
 use log::{debug, error, info, warn};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -29,6 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
+use time::OffsetDateTime;
 use windows::Win32::Foundation::{COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CAPTION_COLOR, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
@@ -1089,7 +1090,7 @@ struct HistoryEntry {
     /// distinguish two same-named media (an audio track and its video) that
     /// legitimately occupy two rows.
     id: u64,
-    at: DateTime<Local>,
+    at: OffsetDateTime,
     /// Pre-formatted HH:MM:SS time, so the listbox paint never re-formats
     /// (or allocates) per row per repaint.
     at_label: String,
@@ -2454,8 +2455,8 @@ impl MainWindowState {
     /// to the newest row on every track change.
     fn push_history(&mut self, track: TrackInfo, state: PlaybackState, disposition: HistoryDisposition) -> u64 {
         let track = track.into_history_text();
-        let at = Local::now();
-        let at_label = at.format("%H:%M:%S").to_string();
+        let at = local_now();
+        let at_label = format_hms(at);
         let cells = history_cell_texts(&track, &at_label, state);
         let row = history_row(&track, at, state);
         let row = wide(&row);
@@ -4949,7 +4950,7 @@ fn redundant_state_row(displayed: PlaybackState, incoming: PlaybackState) -> boo
     displayed == incoming
 }
 
-fn history_row(track: &TrackInfo, at: DateTime<Local>, state: PlaybackState) -> String {
+fn history_row(track: &TrackInfo, at: OffsetDateTime, state: PlaybackState) -> String {
     let artist = if track.artist.trim().is_empty() {
         ""
     } else {
@@ -4961,7 +4962,7 @@ fn history_row(track: &TrackInfo, at: DateTime<Local>, state: PlaybackState) -> 
         PlaybackState::Stopped => "■",
         PlaybackState::NowPlaying => "♪",
     };
-    let mut row = format!("{}  {}  {} — {}", at.format("%H:%M:%S"), status, track.title, artist);
+    let mut row = format!("{}  {}  {} — {}", format_hms(at), status, track.title, artist);
     if !track.album.trim().is_empty() {
         row.push_str(&format!(" — {}", track.album));
     }
@@ -5357,7 +5358,7 @@ fn entry_detail(entry: &HistoryEntry) -> String {
     let mut parts = vec![
         format!(
             "{}  {}",
-            entry.at.format("%H:%M:%S"),
+            format_hms(entry.at),
             match entry.state {
                 PlaybackState::Playing => "Playing",
                 PlaybackState::Paused => "Paused",
@@ -9395,7 +9396,7 @@ mod tests {
         full_track.genre = Some("Synthwave".into());
         let entry = HistoryEntry {
             id: 0,
-            at: Local::now(),
+            at: local_now(),
             at_label: "12:34:56".into(),
             cells: history_cell_texts(&full_track, "12:34:56", PlaybackState::NowPlaying),
             track: full_track,
@@ -9439,7 +9440,7 @@ mod tests {
         tooltip_track.genre = Some("Synthwave".into());
         let entry = HistoryEntry {
             id: 0,
-            at: Local::now(),
+            at: local_now(),
             at_label: "12:00:00".into(),
             cells: history_cell_texts(&tooltip_track, "12:00:00", PlaybackState::Paused),
             track: tooltip_track,
@@ -9879,7 +9880,7 @@ mod tests {
             let track = track(&format!("Track {index}"));
             history.push(HistoryEntry {
                 id: 0,
-                at: Local::now(),
+                at: local_now(),
                 at_label: String::new(),
                 cells: history_cell_texts(&track, "", PlaybackState::Playing),
                 track,
@@ -9966,7 +9967,7 @@ mod tests {
         let track_a = track("Track A");
         history.push(HistoryEntry {
             id: 0,
-            at: Local::now(),
+            at: local_now(),
             at_label: String::new(),
             cells: history_cell_texts(&track_a, "", PlaybackState::Playing),
             track: track_a,
@@ -9976,7 +9977,7 @@ mod tests {
         let track_b = track("Track B");
         history.push(HistoryEntry {
             id: 0,
-            at: Local::now(),
+            at: local_now(),
             at_label: String::new(),
             cells: history_cell_texts(&track_b, "", PlaybackState::Paused),
             track: track_b,
@@ -10010,12 +10011,12 @@ mod tests {
     fn row_omits_artist_when_blank() {
         let mut blank = track("Song");
         blank.artist = "   ".into();
-        let row = history_row(&blank, Local::now(), PlaybackState::Playing);
+        let row = history_row(&blank, local_now(), PlaybackState::Playing);
         assert!(row.contains("Song"));
         assert!(!row.contains("Unknown"));
 
         let titled = track("Song");
-        let row = history_row(&titled, Local::now(), PlaybackState::Paused);
+        let row = history_row(&titled, local_now(), PlaybackState::Paused);
         assert!(row.contains("The Artist"));
     }
 
