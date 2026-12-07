@@ -2187,7 +2187,12 @@ pub(super) fn draw_pill_text_rows(
     } else {
         pill.artist.as_str()
     };
-    let active: [bool; 4] = [true, true, !pill.meta.is_empty(), !pill.source_app.trim().is_empty()];
+    let active: [bool; 4] = [
+        true,
+        true,
+        !pill.meta.is_empty() || pill.meta_prefix.is_some(),
+        !pill.source_app.trim().is_empty(),
+    ];
     let text_top = inset as f32 + pad * scale;
     let mut y = text_top;
     let mut next_band = |i: usize| -> RECT {
@@ -2299,7 +2304,7 @@ pub(super) fn draw_pill_text_rows(
                 width,
                 &meta_rect,
                 &pill.meta,
-                pill.meta_clock,
+                pill.meta_prefix.as_deref(),
                 font_meta,
                 rows[2].1 as i32,
                 h_meta,
@@ -2343,13 +2348,13 @@ pub(super) fn draw_pill_text_rows(
 
 /// Builds the render pieces for a track, computing the meta line once.
 pub(super) fn pill_text_from_track(track: &TrackInfo) -> PillText {
-    let (meta_clock, meta) = track.meta_line_for_overlay(true);
+    let (meta_prefix, meta) = track.meta_line_for_overlay(true);
     PillText {
         title: track.title.clone(),
         artist: track.artist.clone(),
         source_app: track.source_app.as_str().to_owned(),
         app_icon: track.app_icon.clone(),
-        meta_clock,
+        meta_prefix,
         meta,
     }
 }
@@ -2971,13 +2976,12 @@ pub(super) fn draw_morph_content(
     );
 }
 
-/// Draws the meta row of a track pill: when it carries a duration (`clock`),
-/// a vector clock icon is pinned to the left edge of the band and the text
-/// (`meta`, already stripped of the stopwatch glyph by the caller) is drawn
-/// to its right; otherwise the line renders as plain text. The clock icon
-/// uses `accent` (the palette primary) while the text keeps `color`. When
-/// the line overflows and marquees, the icon stays anchored and the text
-/// scrolls in its offset box.
+/// Draws the meta row of a track pill. When a duration prefix is present, a
+/// vector clock icon and the prefix (for example `3:45 ·`, already stripped of
+/// the stopwatch glyph by the caller) stay pinned to the left edge of the
+/// band; only the remaining text (`meta`) scrolls when it overflows.
+/// Otherwise the line renders as plain text. The icon uses `accent` (the
+/// palette primary) while the text keeps `color`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_meta_line_pixels(
     text_scratch: &mut Option<TextScratch>,
@@ -2986,7 +2990,7 @@ pub(super) fn draw_meta_line_pixels(
     width: i32,
     rect: &RECT,
     meta: &str,
-    clock: bool,
+    prefix: Option<&str>,
     font: HFONT,
     font_height: i32,
     tm_height: i32,
@@ -2996,7 +3000,7 @@ pub(super) fn draw_meta_line_pixels(
     marquee: Option<MarqueeCtx<'_>>,
     layer: RenderLayer,
 ) {
-    if !clock {
+    let Some(prefix) = prefix else {
         draw_text_line_pixels(
             text_scratch,
             scratch_utf16,
@@ -3012,13 +3016,14 @@ pub(super) fn draw_meta_line_pixels(
             layer,
         );
         return;
-    }
+    };
     let icon_size = font_height as f32;
     let icon_h = icon_size.round() as i32;
     let gap = (4.0 * scale) as i32;
     let icon_top = rect.top + (rect.bottom - rect.top - icon_h) / 2;
-    // The clock icon is static; only the scrolling text belongs in the
-    // `Foreground` pass, so skip the icon when compositing scrolling rows.
+    // The clock icon and the duration prefix are static; only the scrolling
+    // remainder belongs in the `Foreground` pass, so skip the static parts
+    // when compositing scrolling rows.
     if layer != RenderLayer::Foreground {
         draw_clock_icon_pixels(pixels, width as usize, rect.left, icon_top, icon_size, accent);
     }
@@ -3026,13 +3031,53 @@ pub(super) fn draw_meta_line_pixels(
         left: rect.left + icon_h + gap,
         ..*rect
     };
+    // Only the suffix can scroll, so its box starts after the measured
+    // prefix. The prefix is short and fixed, and DT_CALCRECT does not draw or
+    // flush, so measuring it on each rendered frame is cheap; the expensive
+    // GDI text raster stays cached in the suffix's marquee strip.
+    let prefix_w = if meta.is_empty() {
+        0
+    } else {
+        measure_text_line_width(text_scratch, scratch_utf16, prefix, font, tm_height)
+    };
+    if layer != RenderLayer::Foreground {
+        draw_text_line_pixels(
+            text_scratch,
+            scratch_utf16,
+            pixels,
+            width as usize,
+            prefix,
+            &text_rect,
+            font,
+            tm_height,
+            color,
+            scale,
+            None,
+            layer,
+        );
+    }
+    if meta.is_empty() {
+        return;
+    }
+    let available = (text_rect.right - text_rect.left).max(0);
+    let prefix_visible = prefix_w.clamp(0, available);
+    // The prefix ends at `·`; this gap is the space before the scrolling
+    // album text.
+    let suffix_left = text_rect.left + prefix_visible + (4.0 * scale) as i32;
+    if suffix_left >= text_rect.right {
+        return;
+    }
+    let suffix_rect = RECT {
+        left: suffix_left,
+        ..text_rect
+    };
     draw_text_line_pixels(
         text_scratch,
         scratch_utf16,
         pixels,
         width as usize,
         meta,
-        &text_rect,
+        &suffix_rect,
         font,
         tm_height,
         color,
@@ -3040,6 +3085,49 @@ pub(super) fn draw_meta_line_pixels(
         marquee,
         layer,
     );
+}
+
+/// Stable hash of one line's text for the per-row measurement and marquee
+/// strip caches. GDI may recycle font handle values, so the font handle alone
+/// is not a complete cache key.
+fn hash_text(value: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::hash::DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Natural width of one text line in the row's font, using the same GDI
+/// measure (`DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT`) as the marquee
+/// overflow decision. It shares the row's scratch DC but leaves it clean for
+/// the subsequent prefix and suffix draws.
+fn measure_text_line_width(
+    text_scratch: &mut Option<TextScratch>,
+    scratch_utf16: &mut Vec<u16>,
+    value: &str,
+    font: HFONT,
+    height: i32,
+) -> i32 {
+    if value.is_empty() || height <= 0 || font.0.is_null() {
+        return 0;
+    }
+    let Ok((hdc, ..)) = text_scratch_for(text_scratch, 1, height) else {
+        return 0;
+    };
+    scratch_utf16.clear();
+    scratch_utf16.extend(value.encode_utf16());
+    let mut guard = SelectedObjectGuard::new(hdc, unsafe { select_object(hdc, font) });
+    let mut measured = RECT::default();
+    unsafe {
+        let _ = DrawTextW(
+            hdc,
+            &mut *scratch_utf16,
+            &mut measured,
+            DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT,
+        );
+    }
+    guard.restore();
+    (measured.right - measured.left).max(0)
 }
 
 /// Draws one pill text line into the pixel buffer using Windows' own GDI text
@@ -3119,12 +3207,7 @@ pub(super) fn draw_text_line_pixels(
             // re-runs the DT_CALCRECT measure for unchanged text while a
             // content change that missed `reset_scroll` can never inherit
             // the old measurement.
-            let text_hash = {
-                use std::hash::{Hash, Hasher};
-                let mut hasher = std::hash::DefaultHasher::new();
-                value.hash(&mut hasher);
-                hasher.finish()
-            };
+            let text_hash = hash_text(value);
             let text_w = if ctx.scroll.measured_font.0 == font.0 && ctx.scroll.measured_text == text_hash {
                 ctx.scroll.measured_w
             } else {

@@ -320,24 +320,12 @@ impl TrackInfo {
         }
     }
 
-    /// Compact secondary info line: album (or subtitle/album-artist fallback) ·
-    /// duration · track n/c · genre. Only the parts the app actually provided
-    /// are included. When the album title is empty, the subtitle or album
-    /// artist is shown instead so the line still carries useful context.
-    pub fn meta_line(&self, include_album: bool) -> String {
+    /// Appends the non-duration parts of the meta line (album, track n/c,
+    /// genre) to `line`, each after a ` · ` separator unless `line` is empty.
+    /// Shared by the history text and the overlay's split prefix/suffix form.
+    fn push_meta_suffix(&self, line: &mut String, include_album: bool) {
         use std::fmt::Write as _;
 
-        // This line has at most four components. Building it directly avoids
-        // allocating a Vec<String>, cloning borrowed album/genre strings, and
-        // then allocating again for join(). The returned String is the only
-        // aggregate buffer.
-        let mut line = String::new();
-        if let Some(d) = self.duration_secs {
-            // The stopwatch glyph labels the number as a duration; without it
-            // "3:45" reads ambiguously in a line of text.
-            line.push_str("⏱ ");
-            write_duration_secs(&mut line, d);
-        }
         if include_album {
             let album_line = if !self.album.trim().is_empty() {
                 Some(self.album.as_str())
@@ -359,7 +347,7 @@ impl TrackInfo {
             if !line.is_empty() {
                 line.push_str(" · ");
             }
-            write!(&mut line, "{n}/{c}").expect("writing to a String cannot fail");
+            write!(line, "{n}/{c}").expect("writing to a String cannot fail");
         }
         if let Some(genre) = &self.genre
             && !genre.trim().is_empty()
@@ -369,18 +357,46 @@ impl TrackInfo {
             }
             line.push_str(genre);
         }
+    }
+
+    /// Compact secondary info line: album (or subtitle/album-artist fallback) ·
+    /// duration · track n/c · genre. Only the parts the app actually provided
+    /// are included. When the album title is empty, the subtitle or album
+    /// artist is shown instead so the line still carries useful context.
+    pub fn meta_line(&self, include_album: bool) -> String {
+        // This line has at most four components. Building it directly avoids
+        // allocating a Vec<String>, cloning borrowed album/genre strings, and
+        // then allocating again for join(). The returned String is the only
+        // aggregate buffer.
+        let mut line = String::new();
+        if let Some(d) = self.duration_secs {
+            // The stopwatch glyph labels the number as a duration; without it
+            // "3:45" reads ambiguously in a line of text.
+            line.push_str("⏱ ");
+            write_duration_secs(&mut line, d);
+        }
+        self.push_meta_suffix(&mut line, include_album);
         line
     }
 
-    /// Splits the meta line for the overlay: whether a duration is present
-    /// (the overlay then draws its own vector clock icon) and the text with
-    /// the stopwatch glyph removed, so the emoji never renders through the
-    /// GDI text path. The session history keeps `meta_line`'s glyph. The
-    /// glyph carries no content, so the stripped text is non-empty exactly
-    /// when `meta_line` is.
-    pub fn meta_line_for_overlay(&self, include_album: bool) -> (bool, String) {
-        let line = self.meta_line(include_album);
-        (line.contains('⏱'), line.replace("⏱ ", ""))
+    /// Splits the meta line for the overlay. The duration prefix (with the
+    /// separator before the remaining parts) is drawn beside the vector clock
+    /// icon and stays fixed; only the returned text scrolls when it
+    /// overflows. The stopwatch glyph is omitted, so the emoji never renders
+    /// through the GDI text path. The session history keeps `meta_line`'s
+    /// single glyph-prefixed string.
+    pub fn meta_line_for_overlay(&self, include_album: bool) -> (Option<String>, String) {
+        let mut text = String::new();
+        self.push_meta_suffix(&mut text, include_album);
+        let prefix = self.duration_secs.map(|secs| {
+            let mut prefix = String::new();
+            write_duration_secs(&mut prefix, secs);
+            if !text.is_empty() {
+                prefix.push_str(" ·");
+            }
+            prefix
+        });
+        (prefix, text)
     }
 
     /// Whether `other` denotes the same logical media item as `self` for
@@ -786,7 +802,7 @@ mod tests {
     }
 
     #[test]
-    fn meta_line_for_overlay_strips_the_duration_glyph() {
+    fn meta_line_for_overlay_splits_the_fixed_duration_prefix() {
         let track = TrackInfo {
             album: "Example".into(),
             duration_secs: Some(225),
@@ -799,27 +815,35 @@ mod tests {
         };
         let line = track.meta_line(true);
         assert!(line.contains('⏱'), "meta line must carry the duration glyph");
-        let (has_duration, text) = track.meta_line_for_overlay(true);
-        assert!(has_duration, "a duration must flag the clock icon");
+        let (prefix, text) = track.meta_line_for_overlay(true);
+        assert_eq!(
+            prefix.as_deref(),
+            Some("3:45 ·"),
+            "the duration and separator stay fixed beside the clock icon"
+        );
         assert!(!text.contains('⏱'), "the glyph must be removed: {text}");
-        assert!(!text.trim().is_empty(), "the rest of the line stays");
+        assert!(!text.contains("3:45"), "the duration must not scroll: {text}");
         assert!(
-            text.contains("3:45") && text.contains("Example") && text.contains("3/12"),
+            text.contains("Example") && text.contains("3/12") && text.contains("Pop"),
             "the remaining parts are preserved: {text}"
         );
-        // Duration must precede album so the clock icon (drawn at the left
-        // edge of the overlay row) visually anchors to the duration.
-        assert!(
-            text.find("3:45").unwrap() < text.find("Example").unwrap(),
-            "duration must precede album: {text}"
+        // Without album/track/genre the prefix keeps no dangling separator.
+        let duration_only = TrackInfo {
+            duration_secs: Some(12),
+            ..TrackInfo::default()
+        };
+        assert_eq!(
+            duration_only.meta_line_for_overlay(true),
+            (Some("0:12".to_string()), String::new())
         );
-        // Without a duration the line is left untouched and no icon is drawn.
+        // Without a duration the whole line is the scrolling part and no icon
+        // is drawn.
         let no_duration = TrackInfo {
             album: "Example".into(),
             ..TrackInfo::default()
         };
-        let (has_duration, text) = no_duration.meta_line_for_overlay(true);
-        assert!(!has_duration);
+        let (prefix, text) = no_duration.meta_line_for_overlay(true);
+        assert_eq!(prefix, None);
         assert_eq!(text, no_duration.meta_line(true));
     }
 

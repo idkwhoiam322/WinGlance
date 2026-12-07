@@ -430,7 +430,10 @@ struct PillText {
     artist: String,
     source_app: String,
     app_icon: Option<Arc<[u8]>>,
-    meta_clock: bool,
+    /// The fixed duration prefix of the meta row (for example `3:45 ·`), drawn
+    /// beside the clock icon; `None` when the track has no duration.
+    meta_prefix: Option<String>,
+    /// The scrolling remainder of the meta row: album, track n/c and genre.
     meta: String,
 }
 
@@ -5003,7 +5006,7 @@ mod tests {
             artist: artist.into(),
             source_app: source.into(),
             app_icon: None,
-            meta_clock: false,
+            meta_prefix: None,
             meta: String::new(),
         }
     }
@@ -5032,10 +5035,10 @@ mod tests {
     use super::render::{
         FILL_TINT_WEIGHT, RenderLayer, blend_frames, blit_packed_rows, circle_coverage, clear_frame_scratch,
         clock_icon_coverage, composite_marquee_strip, contrast_ratio, draw_aura, draw_clock_icon_pixels, draw_comet,
-        draw_compact_pill, draw_icon_scaled, draw_pixels, draw_symbol_pixels, draw_text_line_pixels, draw_text_pixels,
-        edge_fade_factor, muted_accent, playback_state_for_track, round_rect_coverage, round_rect_coverage_fast,
-        round_rect_coverage_supersampled, rounded_triangle_coverage, shrink_frame_scratch, steady_art_w_for_content,
-        tinted_fill,
+        draw_compact_pill, draw_icon_scaled, draw_meta_line_pixels, draw_pixels, draw_symbol_pixels,
+        draw_text_line_pixels, draw_text_pixels, edge_fade_factor, muted_accent, playback_state_for_track,
+        round_rect_coverage, round_rect_coverage_fast, round_rect_coverage_supersampled, rounded_triangle_coverage,
+        shrink_frame_scratch, steady_art_w_for_content, tinted_fill,
     };
     use crate::events::{ARTWORK_DECODE, PlaybackType};
     use std::ptr::null_mut;
@@ -9018,6 +9021,95 @@ mod tests {
         );
         let lit = pixels.chunks(4).filter(|p| p[3] > 0).count();
         assert!(lit > 100, "expected glyph pixels with marquee state, got {lit}");
+    }
+
+    #[test]
+    fn meta_duration_prefix_stays_fixed_while_the_album_suffix_scrolls() {
+        fn rect_bytes(pixels: &[u8], width: usize, left: i32, right: i32) -> Vec<u8> {
+            let mut out = Vec::new();
+            for y in 0..30usize {
+                let start = (y * width + left as usize) * 4;
+                let end = start + (right - left) as usize * 4;
+                out.extend_from_slice(&pixels[start..end]);
+            }
+            out
+        }
+
+        let rect = RECT {
+            left: 0,
+            top: 0,
+            right: 80,
+            bottom: 30,
+        };
+        let mut state = OverlayState::new(Config::default(), EventQueue::default());
+        let mut scroll = LineScroll::default();
+        let mut strip = None;
+        let (font, h) = state.fonts.font_for(12, false);
+        let prefix = "3:45 ·";
+        let suffix = "A Very Long Album Name That Overflows";
+
+        let mut pixels = vec![0u8; 200 * 40 * 4];
+        draw_meta_line_pixels(
+            &mut state.text_scratch,
+            &mut state.scratch_utf16,
+            &mut pixels,
+            200,
+            &rect,
+            suffix,
+            Some(prefix),
+            font,
+            h,
+            h,
+            [255, 255, 255, 255],
+            [255, 255, 255, 255],
+            1.0,
+            Some(MarqueeCtx {
+                scroll: &mut scroll,
+                strip: &mut strip,
+            }),
+            RenderLayer::Full,
+        );
+        assert!(scroll.scrolling, "the suffix overflows and must marquee");
+        assert_eq!(
+            strip.as_ref().expect("the overflowing suffix builds a strip").value,
+            suffix,
+            "the fixed duration prefix must not enter the scrolling raster"
+        );
+        let fixed_before = rect_bytes(&pixels, 200, 0, 32);
+        let moving_before = rect_bytes(&pixels, 200, 60, 80);
+
+        scroll.offset = 20.0;
+        let mut moved = vec![0u8; 200 * 40 * 4];
+        draw_meta_line_pixels(
+            &mut state.text_scratch,
+            &mut state.scratch_utf16,
+            &mut moved,
+            200,
+            &rect,
+            suffix,
+            Some(prefix),
+            font,
+            h,
+            h,
+            [255, 255, 255, 255],
+            [255, 255, 255, 255],
+            1.0,
+            Some(MarqueeCtx {
+                scroll: &mut scroll,
+                strip: &mut strip,
+            }),
+            RenderLayer::Full,
+        );
+        assert_eq!(
+            rect_bytes(&moved, 200, 0, 32),
+            fixed_before,
+            "the clock icon and duration prefix must not move with the marquee"
+        );
+        assert_ne!(
+            rect_bytes(&moved, 200, 60, 80),
+            moving_before,
+            "the album suffix must move with the marquee offset"
+        );
     }
 
     #[test]
