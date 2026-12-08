@@ -28,10 +28,11 @@ use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, WINEVENT
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, HCURSOR, HMENU, IsWindow, KillTimer, MSG, PEEK_MESSAGE_REMOVE_TYPE, PeekMessageW, PostMessageW,
-    SET_WINDOW_POS_FLAGS, SHOW_WINDOW_CMD, SendMessageW, SetCursor, SetTimer, SetWindowDisplayAffinity, SetWindowPos,
-    TIMERPROC, TRACK_POPUP_MENU_FLAGS, TrackPopupMenu, UPDATE_LAYERED_WINDOW_FLAGS, UpdateLayeredWindow,
-    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_EX_STYLE, WINDOW_STYLE,
+    CreateWindowExW, GWL_EXSTYLE, GetWindowLongPtrW, HCURSOR, HMENU, IsWindow, KillTimer, MSG,
+    PEEK_MESSAGE_REMOVE_TYPE, PeekMessageW, PostMessageW, SET_WINDOW_POS_FLAGS, SHOW_WINDOW_CMD, SendMessageW,
+    SetCursor, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, TIMERPROC, TRACK_POPUP_MENU_FLAGS,
+    TrackPopupMenu, UPDATE_LAYERED_WINDOW_FLAGS, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    WINDOW_EX_STYLE, WINDOW_STYLE,
 };
 use windows::core::{PCWSTR, Result};
 
@@ -81,6 +82,16 @@ pub unsafe fn set_window_pos(
     flags: SET_WINDOW_POS_FLAGS,
 ) -> Result<()> {
     unsafe { SetWindowPos(hwnd, Some(after), x, y, w, h, flags) }
+}
+
+/// `GetWindowLongPtrW(GWL_EXSTYLE)` as the raw extended-style bits.
+pub unsafe fn window_ex_style(hwnd: HWND) -> u32 {
+    unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 }
+}
+
+/// `SetWindowLongPtrW(GWL_EXSTYLE)`; returns the previous raw style bits.
+pub unsafe fn set_window_ex_style(hwnd: HWND, style: u32) -> u32 {
+    unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style as isize) as u32 }
 }
 
 /// `SetWindowDisplayAffinity`: exclude the window from supported capture APIs

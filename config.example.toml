@@ -79,6 +79,10 @@ fade_persistent_pill = true
 # which requires Windows 10 version 2004 or later; capture-method support
 # varies, and this is not DRM.
 exclude_from_capture = false
+# Pass mouse input over the pill through to the window underneath (for
+# example, a fullscreen game). Off by default: the pill keeps clicks over its
+# bounds, where they do nothing and never reach the app behind it.
+click_through = false
 
 [behavior]
 enable_track_change = true

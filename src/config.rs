@@ -246,6 +246,12 @@ pub struct OverlayConfig {
     /// overlay HWND renders both the Compact and Expanded layouts, so one
     /// affinity applies to both. Default: `false`.
     pub exclude_from_capture: bool,
+    /// When enabled, mouse input over the overlay window passes through to
+    /// the window underneath (for example, a fullscreen game). When disabled
+    /// (the default), the overlay keeps mouse input over its bounds: a click
+    /// there does nothing and does not reach the app behind it. The pill
+    /// remains passive either way — it never activates or handles clicks.
+    pub click_through: bool,
     /// Optional Windows 11 Composition glass behind the pill. The existing
     /// layered renderer remains responsible for sharp content and the aura;
     /// a companion desktop Backdrop + Gaussian-blur window is created lazily only
@@ -453,6 +459,7 @@ impl Default for OverlayConfig {
             expand_compact_on_hover: true,
             fade_persistent_pill: true,
             exclude_from_capture: false,
+            click_through: false,
             glass_effect: false,
             glass_blur_amount: 16,
             glass_opacity_percent: 10,
@@ -1299,6 +1306,15 @@ mod tests {
 
         let explicit_on: Config = toml::from_str("[overlay]\nexclude_from_capture = true\n").unwrap();
         assert!(explicit_on.overlay.exclude_from_capture);
+    }
+
+    #[test]
+    fn click_through_defaults_off_and_loads_an_explicit_on() {
+        let config = Config::default();
+        assert!(!config.overlay.click_through);
+
+        let explicit_on: Config = toml::from_str("[overlay]\nclick_through = true\n").unwrap();
+        assert!(explicit_on.overlay.click_through);
     }
 
     #[test]

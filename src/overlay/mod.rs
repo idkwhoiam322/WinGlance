@@ -31,8 +31,8 @@ use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, UiaReturnRawElementProvid
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, DefWindowProcW, EVENT_SYSTEM_FOREGROUND, GetCursorPos, GetForegroundWindow,
     GetWindowThreadProcessId, HTTRANSPARENT, HWND_TOPMOST, IsWindowVisible, MA_NOACTIVATE, MSG, PM_REMOVE, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
-    ShowWindow, WINEVENT_OUTOFCONTEXT, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_GETOBJECT,
+    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+    SWP_NOZORDER, ShowWindow, WINEVENT_OUTOFCONTEXT, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_GETOBJECT,
     WM_MOUSEACTIVATE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_TIMER, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -1035,6 +1035,7 @@ pub(crate) fn preview_settings_change(hwnd: HWND, config: Config) {
     if hwnd.0.is_null() {
         return;
     }
+    let click_through = config.overlay.click_through;
     unsafe {
         let state_ptr = window_state::<OverlayState>(hwnd);
         if state_ptr.is_null() {
@@ -1045,6 +1046,7 @@ pub(crate) fn preview_settings_change(hwnd: HWND, config: Config) {
         state.compact_position = OverlayPos::compact_from_config(&config);
         state.enabled = config.behavior.notifications_enabled;
         *state.config = config;
+        apply_click_through_style(hwnd, click_through);
 
         // A settings preview is a hard visual refresh. Drop caches/morph state
         // that could otherwise carry geometry or chrome from the old config.
@@ -1158,6 +1160,59 @@ pub(crate) fn set_capture_exclusion(hwnd: HWND, enabled: bool) {
     }
     apply_capture_exclusion(hwnd, enabled);
     info!("overlay capture exclusion set to {enabled}");
+}
+
+/// Toggles only the `WS_EX_TRANSPARENT` bit, preserving the layered, topmost,
+/// tool-window and no-activate bits that the rest of the overlay needs.
+fn click_through_ex_style(style: u32, enabled: bool) -> u32 {
+    if enabled {
+        style | WS_EX_TRANSPARENT.0
+    } else {
+        style & !WS_EX_TRANSPARENT.0
+    }
+}
+
+/// Applies the click-through mouse style to the live overlay. A frame change
+/// makes the new extended style take effect immediately; the position, size
+/// and Z-order are left alone.
+fn apply_click_through_style(hwnd: HWND, enabled: bool) {
+    unsafe {
+        let current = crate::winapi::window_ex_style(hwnd);
+        let next = click_through_ex_style(current, enabled);
+        if next == current {
+            return;
+        }
+        let _ = crate::winapi::set_window_ex_style(hwnd, next);
+        if let Err(error) = set_window_pos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        ) {
+            warn!("overlay click-through frame refresh failed: {error}");
+        }
+    }
+}
+
+/// Pushes the click-through setting to the live overlay (which keeps its own
+/// config snapshot) and applies the mouse style immediately. Rendering, hover
+/// polling and the glass companion are unaffected.
+pub(crate) fn set_click_through(hwnd: HWND, enabled: bool) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let state_ptr = window_state::<OverlayState>(hwnd);
+        if state_ptr.is_null() {
+            return;
+        }
+        (*state_ptr).config.overlay.click_through = enabled;
+    }
+    apply_click_through_style(hwnd, enabled);
+    info!("overlay click_through set to {enabled}");
 }
 
 /// Pushes a layout-mode change to the live overlay (which keeps its own config
@@ -4196,8 +4251,9 @@ impl OverlayState {
     }
 
     /// Whether the cursor currently sits over the pill body (not the aura
-    /// ring). The overlay window is `WS_EX_TRANSPARENT`, so it receives no
-    /// mouse messages; the cursor is polled instead on the animation tick.
+    /// ring). The overlay may be `WS_EX_TRANSPARENT` (when click-through is
+    /// enabled), so it is not guaranteed mouse messages; the cursor is polled
+    /// on the animation tick either way.
     fn is_cursor_over_pill(&self) -> bool {
         #[cfg(test)]
         if let Some(over) = self.test_cursor_over {
@@ -4744,11 +4800,16 @@ pub(crate) fn create_window(
     // single content-change choke point) can always write it; the UIA
     // provider built in `WM_GETOBJECT` reads the same cell.
     state.pill_name = Some(Arc::new(Mutex::new(None)));
+    let click_through = state.config.overlay.click_through;
+    let mut ex_style = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
+    if click_through {
+        ex_style |= WS_EX_TRANSPARENT;
+    }
     let state_ptr = Box::into_raw(state);
     OVERLAY_STATE_CLAIMED.reset();
     let hwnd = unsafe {
         crate::winapi::create_window(
-            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+            ex_style,
             PCWSTR(class_name.as_ptr()),
             PCWSTR(wide("WinGlance").as_ptr()),
             WS_POPUP,
@@ -4888,7 +4949,16 @@ unsafe fn window_proc_body(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
 
     let state_ptr = window_state::<OverlayState>(hwnd);
     match message {
-        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_NCHITTEST => {
+            // Click-through is opt-in. While off, the default hit test keeps
+            // mouse input on the pill, so a click there cannot reach another
+            // process (the pill itself has no click actions).
+            if !state_ptr.is_null() && (*state_ptr).config.overlay.click_through {
+                LRESULT(HTTRANSPARENT as isize)
+            } else {
+                DefWindowProcW(hwnd, message, wparam, lparam)
+            }
+        }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_GETOBJECT => {
             // UI Automation asks for a provider with lParam == UiaRootObjectId;
@@ -5073,6 +5143,16 @@ mod tests {
     // Test-only imports: the bin compilation must not see these (the moved
     // modules and the windows APIs below are used only by the tests).
     use super::fullscreen::{DisplayInfo, auto_source_matches, rect_covers_monitor, resolve_target};
+
+    #[test]
+    fn click_through_style_only_toggles_the_transparent_bit() {
+        let base = (WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE).0;
+        let off = click_through_ex_style(base, false);
+        assert_eq!(off, base);
+        let on = click_through_ex_style(off, true);
+        assert_eq!(on, base | WS_EX_TRANSPARENT.0);
+        assert_eq!(click_through_ex_style(on, false), base);
+    }
 
     fn pill_text(title: &str, artist: &str, source: &str) -> PillText {
         PillText {

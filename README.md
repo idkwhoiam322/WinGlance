@@ -3,8 +3,8 @@
 A passive, always-on-top media overlay for Windows 10/11. When the track or
 playback state changes, WinGlance shows a small rounded pill with the album art,
 a palette-tinted glow, and the app that's playing — without ever stealing
-focus or intercepting clicks. Built for gaming and fullscreen use: it never
-interrupts and never needs interaction.
+focus. Built for gaming and fullscreen use: it never interrupts and never needs
+interaction. Click-through is optional and off by default; see below.
 
 ## Features
 
@@ -20,9 +20,11 @@ interrupts and never needs interaction.
   configured accent.
 - **Source-app icons** — the app's icon (from its Windows AUMID) renders
   next to the source name.
-- **Completely passive** — `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`: no focus
-  steal, no Alt-Tab entry, no click capture. Clicks pass straight through to
-  your game.
+- **Completely passive** — `WS_EX_NOACTIVATE`: no focus steal, no Alt-Tab
+  entry, no click actions. Click-through is a setting (`overlay.click_through`,
+  off by default): when enabled, the pill is a layered `WS_EX_TRANSPARENT`
+  window so clicks pass straight through to your game; when disabled, clicks
+  over the pill do nothing and do not reach the app behind it.
 - **Hover interaction** — hover a compact pill and it expands in place so
   you can read it (a second hover dismisses it); hover an expanded pill and
   it dismisses within 500 ms instead of waiting out its full duration. Leave
@@ -152,8 +154,11 @@ checks: `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings
   copies).
 - `src/positioner.rs` — the drag-to-place sample window.
 
-The foreground overlay is a click-through layered window rendered with GDI and
-`UpdateLayeredWindow`. When `overlay.glass_effect` is enabled and supported,
+The foreground overlay is a layered window rendered with GDI and
+`UpdateLayeredWindow`. With `overlay.click_through` enabled it also carries
+layered `WS_EX_TRANSPARENT`, so mouse input passes to the window underneath;
+when disabled (the default) it keeps mouse input over its bounds. When
+`overlay.glass_effect` is enabled and supported,
 a non-activating Windows Composition companion HWND sits directly behind the
 pill body and supplies live desktop Backdrop Gaussian blur plus a restrained tint;
 the GDI foreground keeps artwork, text, progress, edge light, aura and comet
