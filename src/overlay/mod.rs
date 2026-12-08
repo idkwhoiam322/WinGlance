@@ -62,7 +62,10 @@ use morph::{
     collapse_duration, ease_out_quint, frame_content_size, hover_engaged, hover_progress, hover_step, lagged_collapse,
     lagged_expand, morph_duration, normalized_elapsed, reversal_seed, spring_collapse,
 };
-use render::{AURA_HALO_LOGICAL, ORBIT_PERIOD_SECS, pill_text_from_track, playback_state_for_track, render_layered};
+use render::{
+    AURA_HALO_LOGICAL, ORBIT_PERIOD_SECS, paused_pulse_intensity, pill_text_from_track, playback_state_for_track,
+    render_layered,
+};
 
 /// How long an in-place content swap dissolves the previous frame into the
 /// new one (see `ContentFade`).
@@ -526,9 +529,9 @@ fn should_render_this_tick(
     marquee_moved: bool,
     bar_moved: bool,
     persistent_fade: bool,
-    orbiting: bool,
+    comet_live: bool,
 ) -> bool {
-    layout_flipped || phase_animating || hover_morph || marquee_moved || bar_moved || persistent_fade || orbiting
+    layout_flipped || phase_animating || hover_morph || marquee_moved || bar_moved || persistent_fade || comet_live
 }
 
 #[cfg(test)]
@@ -716,6 +719,13 @@ struct OverlayState {
     /// Whether the previous tick saw the sweep live; a false→true edge
     /// re-anchors the base at the last displayed angle.
     orbit_was_on: bool,
+    /// When the current paused breath started, if one is running. `None`
+    /// until the first paused tick anchors it; while set, the frozen comet's
+    /// brightness follows `paused_pulse_intensity`.
+    paused_pulse_started_at: Option<Instant>,
+    /// Whether the previous tick saw the paused breath live; a false→true
+    /// edge restarts the breath at full brightness.
+    paused_pulse_was_on: bool,
     /// Whether the current content is playing (drives freeze/resume).
     progress_playing: bool,
     /// The layer the current render pass should draw (set by `render_layered`
@@ -1503,6 +1513,8 @@ impl OverlayState {
             orbit_base: 0.0,
             orbit_started_at: Instant::now(),
             orbit_was_on: false,
+            paused_pulse_started_at: None,
+            paused_pulse_was_on: false,
             position,
             compact_position,
             // Every show path re-resolves the layout before the first frame
@@ -1794,10 +1806,11 @@ impl OverlayState {
             || self.hover_expand.is_some()
             || self.content_fade.is_some()
             || self.persistent_fade_active();
-        // The comet alone no longer buys refresh-rate frames: a slow glow
-        // reads just as smoothly at ~15 Hz, which cuts a playing pill's
-        // steady-state render load to about a quarter.
-        let comet_only = !animating && self.orbiting();
+        // The comet (or a paused breath) alone no longer buys refresh-rate
+        // frames: a slow glow reads just as smoothly at ~15 Hz, which cuts a
+        // playing or paused pill's steady-state render load to about a
+        // quarter.
+        let comet_only = !animating && self.comet_live();
         let marquee_active = self.scroll.iter().any(|line| line.scrolling);
         let now = Instant::now();
         let raw = if animating || marquee_active {
@@ -3189,18 +3202,61 @@ impl OverlayState {
         }
     }
 
+    /// Whether the current content is explicitly paused. Unlike
+    /// `!content_playing()`, this excludes stopped and idle content: only a
+    /// real pause keeps the frozen comet breathing.
+    fn content_paused(&self) -> bool {
+        if self.idle_content {
+            return false;
+        }
+        match &self.content {
+            Some(MediaEvent::TrackChanged(track)) => track.playback_state == Some(PlaybackState::Paused),
+            Some(MediaEvent::PlaybackStateChanged(PlaybackState::Paused, _)) => true,
+            _ => false,
+        }
+    }
+
     /// The aura comet sweep is active while the pill is on screen with
     /// playing content. It is gated on the pill's life, not its shape or
     /// animation state: the angle advances through the entrance, the hover
     /// expand/collapse morphs and the exit, so the sweep never pauses for a
     /// size change. Pausing, stopping, the PersistentCompact idle fade
     /// (a resting pill must not burn refresh-rate repaints at 25% opacity),
-    /// or hiding freezes it.
+    /// or hiding freezes it; a paused, visible pill keeps the arc in place
+    /// and breathes instead (see `paused_pulse`).
     fn orbiting(&self) -> bool {
         crate::winutil::animations_enabled()
             && !matches!(self.phase, Phase::Hidden)
             && !self.persistent_faded
             && self.content_playing()
+    }
+
+    /// The frozen comet's paused breath: the arc stays where playback
+    /// stopped and dims/brightens instead of disappearing. Same life/shape
+    /// gating as `orbiting`, but the content must be explicitly paused.
+    fn paused_pulse(&self) -> bool {
+        crate::winutil::animations_enabled()
+            && !matches!(self.phase, Phase::Hidden)
+            && !self.persistent_faded
+            && self.content_paused()
+    }
+
+    /// Whether a comet should be painted this frame: the live sweep while
+    /// playing or the breathing arc while paused.
+    fn comet_live(&self) -> bool {
+        self.orbiting() || self.paused_pulse()
+    }
+
+    /// Brightness multiplier for the comet on this frame. Playing is always
+    /// full; a paused arc breathes from full down to the configured floor
+    /// and back over one period. Before the first paused tick anchors the
+    /// breath it stays full, so pausing never flashes the arc darker.
+    fn comet_intensity(&self) -> f32 {
+        if !self.paused_pulse() {
+            return 1.0;
+        }
+        self.paused_pulse_started_at
+            .map_or(1.0, |started| paused_pulse_intensity(started.elapsed().as_secs_f32()))
     }
 
     fn tick_layout_check(&mut self) -> (bool, bool) {
@@ -3736,6 +3792,15 @@ impl OverlayState {
             let elapsed = self.orbit_started_at.elapsed().as_secs_f32();
             self.orbit_angle = (self.orbit_base + elapsed * ORBIT_ANGULAR_SPEED) % std::f32::consts::TAU;
         }
+        // The paused breath uses its own anchor: the sweep's angle stays
+        // frozen, while the brightness runs from full back down and up. A
+        // false→true edge starts the breath at full instead of resuming
+        // mid-dip after a fade or a hidden stretch.
+        let pulsing_now = self.paused_pulse();
+        if pulsing_now && !self.paused_pulse_was_on {
+            self.paused_pulse_started_at = Some(now);
+        }
+        self.paused_pulse_was_on = pulsing_now;
         // Foreground re-check: a foreground change flips the Auto pill between
         // layouts within one static tick even when no media event arrives
         // (an alt-tab into a fullscreen game mid-pill). Persistent-compact
@@ -3795,7 +3860,7 @@ impl OverlayState {
             marquee_moved,
             bar_moved,
             self.persistent_fade_active(),
-            self.orbiting(),
+            self.comet_live(),
         ) {
             self.render();
         }
@@ -3810,11 +3875,14 @@ impl OverlayState {
         {
             self.render_count += 1;
         }
-        // The comet sweep is painted at its current angle only while it is
-        // live; a render arriving outside the sweep (paused, stopped or
-        // hidden) draws no comet. Read before the take below: `orbiting`
+        // The comet is painted while the sweep is live or the paused arc is
+        // breathing; a stopped, hidden or idle-faded pill draws no comet. The
+        // angle stays frozen during the paused breath, so the arc dims and
+        // brightens in place. Read before the take below: `comet_live`
         // inspects the content that this render is about to consume.
-        let orbit_angle = self.orbiting().then_some(self.orbit_angle);
+        let comet_live = self.comet_live();
+        let orbit_angle = comet_live.then_some(self.orbit_angle);
+        let comet_intensity = self.comet_intensity();
         let Some(content) = self.content.take() else {
             return;
         };
@@ -3886,6 +3954,7 @@ impl OverlayState {
             compact && morph.is_none(),
             morph,
             orbit_angle,
+            comet_intensity,
         );
         self.content = Some(content);
         if let Err(error) = result {
@@ -4320,6 +4389,11 @@ impl OverlayState {
         // position when the sweep next comes alive (a fresh show, an un-fade,
         // or a resume after pause), instead of snapping back to zero. Only a
         // fresh process start zeroes it (see `new`).
+        // The paused breath restarts on the next show: a wall-clock anchor
+        // kept across a hidden stretch would resume mid-dip at an arbitrary
+        // phase.
+        self.paused_pulse_started_at = None;
+        self.paused_pulse_was_on = false;
         self.persistent_collapse_on_dismiss = false;
         // The fade state belongs to the shown pill: a later show (including
         // a settings-push sample resurrecting an auto-hidden pill) must
@@ -8774,7 +8848,19 @@ mod tests {
         let pill_h = buf - inset * 2;
         // Angle 0 is the +x direction: the comet sits on the pill's right
         // side, riding the halo band.
-        draw_comet(&mut pixels, buf, buf, palette, inset, pill_w, pill_h, 8.0, 1.0, 0.0);
+        draw_comet(
+            &mut pixels,
+            buf,
+            buf,
+            palette,
+            inset,
+            pill_w,
+            pill_h,
+            8.0,
+            1.0,
+            0.0,
+            1.0,
+        );
         let alpha_at = |pixels: &[u8], x: usize, y: usize| pixels[(y * buf + x) * 4 + 3];
         let near_right = alpha_at(&pixels, inset + pill_w + 2, inset + pill_h / 2);
         assert!(near_right > 0, "the comet must glow on its sweep side");
@@ -8803,6 +8889,7 @@ mod tests {
             8.0,
             1.0,
             std::f32::consts::PI,
+            1.0,
         );
         let near_left = alpha_at(&moved, inset - 2, inset + pill_h / 2);
         assert!(near_left > 0, "the comet must follow its angle around the pill");
@@ -8823,11 +8910,46 @@ mod tests {
             8.0,
             1.0,
             std::f32::consts::PI * 1.5,
+            1.0,
         );
         let near_top = alpha_at(&wrapped, inset + pill_w / 2, inset - 2);
         assert!(near_top > 0, "the comet must cross the angular boundary");
         let stale_upper_left = alpha_at(&wrapped, inset - 2, inset + pill_h / 2 - 4);
         assert_eq!(stale_upper_left, 0, "the wrapped sweep must not leave a trail");
+    }
+
+    #[test]
+    fn comet_intensity_dims_the_arc_without_moving_it() {
+        let buf = 60;
+        let palette = Palette {
+            primary: [255, 0, 0, 255],
+            secondary: [0, 0, 255, 255],
+        };
+        let inset = 10usize;
+        let pill_w = buf - inset * 2;
+        let pill_h = pill_w;
+        let mut full = vec![0u8; buf * buf * 4];
+        let mut dim = vec![0u8; buf * buf * 4];
+        draw_comet(&mut full, buf, buf, palette, inset, pill_w, pill_h, 8.0, 1.0, 0.0, 1.0);
+        draw_comet(
+            &mut dim,
+            buf,
+            buf,
+            palette,
+            inset,
+            pill_w,
+            pill_h,
+            8.0,
+            1.0,
+            0.0,
+            super::render::PAUSED_PULSE_MIN_INTENSITY,
+        );
+        let alpha_at = |pixels: &[u8]| pixels[((inset + pill_h / 2) * buf + (inset + pill_w + 2)) * 4 + 3];
+        assert!(alpha_at(&dim) > 0, "the dimmed arc must stay visible");
+        assert!(
+            alpha_at(&dim) < alpha_at(&full),
+            "the dimmed arc must be weaker than the live sweep"
+        );
     }
 
     #[test]
@@ -11948,9 +12070,9 @@ mod tests {
     }
 
     #[test]
-    fn the_sweep_freezes_for_a_paused_track() {
-        // Paused content freezes the sweep: the angle must not advance and
-        // the settled pill must not repaint.
+    fn the_sweep_freezes_but_breathes_for_a_paused_track() {
+        // Paused content freezes the sweep's angle, but the arc stays visible
+        // and breathes, so the settled pill must repaint at the comet cadence.
         let mut state = OverlayState::new(Config::default(), EventQueue::default());
         state.phase = Phase::Shown;
         state.layout = LayoutMode::Expanded;
@@ -11960,7 +12082,62 @@ mod tests {
         let before = state.render_count;
         state.tick();
         assert_eq!(state.orbit_angle, 0.0, "a paused track must not advance the sweep");
-        assert_eq!(state.render_count, before, "a paused settled pill must not repaint");
+        assert_eq!(
+            state.render_count,
+            before + 1,
+            "a paused pill must repaint so the frozen arc breathes"
+        );
+        assert!(state.paused_pulse(), "the paused arc must stay live");
+        assert!(
+            state.comet_intensity() > 0.99,
+            "the breath must start at full brightness"
+        );
+    }
+
+    #[test]
+    fn the_paused_breath_dips_at_half_the_period() {
+        let mut state = OverlayState::new(Config::default(), EventQueue::default());
+        state.phase = Phase::Shown;
+        let mut paused_track = track_for("spotify", "Frozen", "Artist");
+        paused_track.playback_state = Some(PlaybackState::Paused);
+        state.content = Some(MediaEvent::TrackChanged(paused_track));
+        state.paused_pulse_started_at = Some(Instant::now() - Duration::from_secs(2));
+        let intensity = state.comet_intensity();
+        assert!(
+            (intensity - super::render::PAUSED_PULSE_MIN_INTENSITY).abs() < 0.01,
+            "half the period must sit at the dimmest point: {intensity}"
+        );
+    }
+
+    #[test]
+    fn a_stopped_pill_does_not_breathe() {
+        // Stopped content is a tombstone, not a pause: the comet must stay off
+        // and the settled pill must not repaint.
+        let mut state = OverlayState::new(Config::default(), EventQueue::default());
+        state.phase = Phase::Shown;
+        state.layout = LayoutMode::Expanded;
+        let mut stopped_track = track_for("spotify", "Done", "Artist");
+        stopped_track.playback_state = Some(PlaybackState::Stopped);
+        state.content = Some(MediaEvent::TrackChanged(stopped_track));
+        assert!(!state.paused_pulse(), "stopped content must not breathe");
+        let before = state.render_count;
+        state.tick();
+        assert_eq!(state.render_count, before, "a stopped settled pill must not repaint");
+    }
+
+    #[test]
+    fn the_paused_breath_respects_the_pill_life_gates() {
+        let mut state = OverlayState::new(Config::default(), EventQueue::default());
+        state.phase = Phase::Shown;
+        let mut paused_track = track_for("spotify", "Frozen", "Artist");
+        paused_track.playback_state = Some(PlaybackState::Paused);
+        state.content = Some(MediaEvent::TrackChanged(paused_track));
+        assert!(state.paused_pulse());
+        state.persistent_faded = true;
+        assert!(!state.paused_pulse(), "the idle fade must not keep the breath alive");
+        state.persistent_faded = false;
+        state.phase = Phase::Hidden;
+        assert!(!state.paused_pulse(), "a hidden pill must not keep the breath alive");
     }
 
     #[test]

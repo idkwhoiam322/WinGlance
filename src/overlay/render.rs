@@ -163,6 +163,7 @@ pub(super) fn render_layered(
     compact: bool,
     morph: Option<MorphProgress>,
     orbit_angle: Option<f32>,
+    comet_intensity: f32,
 ) -> Result<()> {
     let glass_requested = state.config.overlay.glass_effect;
     state
@@ -412,6 +413,7 @@ pub(super) fn render_layered(
             compact,
             morph,
             angle: orbit_angle,
+            intensity: comet_intensity,
         },
     );
     // A single oversized metadata string (huge title/album) can inflate the
@@ -4065,6 +4067,22 @@ pub(super) const ORBIT_COMET_PEAK_ALPHA: f32 = 210.0;
 /// moving counterpart is visibly readable through the glass without altering
 /// the established outer sweep itself.
 pub(super) const INNER_COMET_PEAK_ALPHA: f32 = 88.0;
+/// One full pause breath of the frozen comet, in seconds. A paused pill keeps
+/// the arc where playback stopped and modulates its brightness instead of
+/// dropping the sweep, so the paused state still reads as alive.
+pub(super) const PAUSED_PULSE_PERIOD_SECS: f32 = 4.0;
+/// Lowest brightness the paused breath reaches, as a fraction of the live
+/// comet's peak alpha. The arc stays visible without reading as playback.
+pub(super) const PAUSED_PULSE_MIN_INTENSITY: f32 = 0.30;
+
+/// Brightness multiplier for the comet frozen by a pause: full at the pause
+/// edge, a smooth cosine dip to `PAUSED_PULSE_MIN_INTENSITY` at half the
+/// period, and full again at the period boundary. Wraps for long pauses.
+pub(super) fn paused_pulse_intensity(elapsed_secs: f32) -> f32 {
+    let phase = (elapsed_secs / PAUSED_PULSE_PERIOD_SECS).rem_euclid(1.0);
+    let breath = 0.5 + 0.5 * (phase * std::f32::consts::TAU).cos();
+    PAUSED_PULSE_MIN_INTENSITY + (1.0 - PAUSED_PULSE_MIN_INTENSITY) * breath
+}
 
 /// Per-row evaluation windows for the aura sweep, as two `[start, end)`
 /// pixel ranges (the second empty when the bands merge or the row is full).
@@ -4315,6 +4333,7 @@ struct InnerCometContext {
     aura: InnerAuraContext,
     angle: f32,
     half_span: f32,
+    peak_alpha: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -4325,6 +4344,7 @@ struct InnerCometSpec {
     palette: Palette,
     style: InnerAuraStyle,
     angle: f32,
+    intensity: f32,
 }
 
 /// Moving counterpart to the static inner aura. It reuses the exact same
@@ -4348,6 +4368,7 @@ fn draw_inner_comet_bleed(pixels: &mut [u8], width: usize, spec: InnerCometSpec)
         aura,
         angle: spec.angle,
         half_span: ORBIT_COMET_HALF_SPAN_DEG.to_radians(),
+        peak_alpha: INNER_COMET_PEAK_ALPHA * spec.intensity.clamp(0.0, 1.0),
     };
     for y in 0..spec.pill_h {
         draw_inner_comet_row(pixels, width, y, ctx);
@@ -4374,7 +4395,7 @@ fn inner_comet_sample(x: usize, y: usize, ctx: InnerCometContext) -> Option<([u8
     let t = (diff / ctx.half_span).clamp(0.0, 1.0);
     let s = 1.0 - t;
     let bump = s * s * (3.0 - 2.0 * s);
-    let alpha = (INNER_COMET_PEAK_ALPHA * strength * bump).round() as u32;
+    let alpha = (ctx.peak_alpha * strength * bump).round() as u32;
     (alpha > 0).then_some((rgb, alpha))
 }
 
@@ -4428,6 +4449,7 @@ pub(super) fn draw_comet(
     radius: f32,
     scale: f32,
     angle: f32,
+    intensity: f32,
 ) {
     let c1 = palette.primary;
     let c2 = palette.secondary;
@@ -4435,6 +4457,9 @@ pub(super) fn draw_comet(
     let center_x = inset as f32 + pill_w as f32 * 0.5;
     let center_y = inset as f32 + pill_h as f32 * 0.5;
     let half_span = ORBIT_COMET_HALF_SPAN_DEG.to_radians();
+    // The paused breath dims the same arc in place; scaling the peak here keeps
+    // the whole sweep (and its glass-only counterpart) on one brightness knob.
+    let peak_alpha = ORBIT_COMET_PEAK_ALPHA * intensity.clamp(0.0, 1.0);
     // The comet contributes on exactly the same signed-distance band as the
     // ring (-1.5 < d <= margin), so the aura's per-row windows bound it too:
     // without them this sweep evaluates the SDF, an atan2 and an exp for
@@ -4488,7 +4513,7 @@ pub(super) fn draw_comet(
             // matches the glow it rides.
             let falloff = falloff_lookup(lut, d);
             let edge = (margin as f32 - d).clamp(0.0, 1.0);
-            let alpha = (ORBIT_COMET_PEAK_ALPHA * inner_aa * bump * falloff * edge).round() as u32;
+            let alpha = (peak_alpha * inner_aa * bump * falloff * edge).round() as u32;
             if alpha > 0 {
                 composite(pixels, buf_w, x, y, rgb, alpha);
             }
@@ -4505,6 +4530,7 @@ struct OrbitCometFrame {
     compact: bool,
     morph: Option<MorphProgress>,
     angle: Option<f32>,
+    intensity: f32,
 }
 
 /// Paint the active-playback orbit without adding another branch to the large
@@ -4537,6 +4563,7 @@ fn draw_orbit_comet_layer(state: &OverlayState, pixels: &mut [u8], frame: OrbitC
         radius,
         frame.scale,
         angle,
+        frame.intensity,
     );
 
     if state.backdrop.active() {
@@ -4553,6 +4580,7 @@ fn draw_orbit_comet_layer(state: &OverlayState, pixels: &mut [u8], frame: OrbitC
                     scale: frame.scale,
                 },
                 angle,
+                intensity: frame.intensity,
             },
         );
     }
@@ -4991,6 +5019,16 @@ mod tests {
         assert!(mid[1] > mid[2], "text should trail artwork slightly: {mid:?}");
         let early = content_transition_weights_at(0.04);
         assert_eq!(early[2], 0.0, "text delay should suppress the first few milliseconds");
+    }
+
+    #[test]
+    fn paused_pulse_curve_starts_full_dips_and_returns() {
+        assert!((paused_pulse_intensity(0.0) - 1.0).abs() < 1e-6);
+        let trough = PAUSED_PULSE_PERIOD_SECS / 2.0;
+        assert!((paused_pulse_intensity(trough) - PAUSED_PULSE_MIN_INTENSITY).abs() < 1e-6);
+        assert!((paused_pulse_intensity(PAUSED_PULSE_PERIOD_SECS) - 1.0).abs() < 1e-6);
+        // The cycle wraps: the second breath repeats the first.
+        assert!((paused_pulse_intensity(PAUSED_PULSE_PERIOD_SECS * 1.5) - PAUSED_PULSE_MIN_INTENSITY).abs() < 1e-6);
     }
 
     #[test]
