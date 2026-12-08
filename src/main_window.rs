@@ -4417,8 +4417,7 @@ impl MainWindowState {
         let row_h = (34.0 * scale) as i32;
         let new_scroll = settings_focus_scroll_y(self.settings_scroll_y, t.cy, client_h, row_h);
         if new_scroll != self.settings_scroll_y {
-            self.settings_scroll_y = new_scroll;
-            self.sync_settings_scroll(client_w, client_h);
+            self.set_settings_scroll(new_scroll, client_w, client_h);
         }
         raise_settings_focus_event(self.hwnd, new_hover);
     }
@@ -4457,10 +4456,23 @@ impl MainWindowState {
         }
     }
 
+    /// Sets the live Settings scroll offset, re-clamps it, and repaints the
+    /// pane whenever the offset actually moves. Wheel, thumb-drag and keyboard
+    /// scrolls arrive while the client is valid, and the row layout is rebuilt
+    /// at the new offset, so a moved document must repaint as a whole; a
+    /// partial hover repaint alone would land new rows on top of the old frame.
+    fn set_settings_scroll(&mut self, target: i32, client_w: i32, client_h: i32) {
+        let before = self.settings_scroll_y;
+        self.settings_scroll_y = target;
+        self.sync_settings_scroll(client_w, client_h);
+        if self.settings_scroll_y != before {
+            self.invalidate();
+        }
+    }
+
     /// Applies a scroll delta (client pixels) then syncs the range.
     fn scroll_settings_by(&mut self, delta: i32, client_w: i32, client_h: i32) {
-        self.settings_scroll_y = self.settings_scroll_y.saturating_add(delta);
-        self.sync_settings_scroll(client_w, client_h);
+        self.set_settings_scroll(self.settings_scroll_y.saturating_add(delta), client_w, client_h);
     }
 
     fn layout(&self) {
@@ -7233,13 +7245,11 @@ unsafe fn navigate_settings_from_keyboard(hwnd: HWND, state: &mut MainWindowStat
         VK_NEXT => scroll_settings_page(state, client_w, 1),
         VK_HOME => {
             let (_, client_h) = client_size(hwnd);
-            state.settings_scroll_y = 0;
-            state.sync_settings_scroll(client_w, client_h);
+            state.set_settings_scroll(0, client_w, client_h);
         }
         VK_END => {
             let (_, client_h) = client_size(hwnd);
-            state.settings_scroll_y = i32::MAX;
-            state.sync_settings_scroll(client_w, client_h);
+            state.set_settings_scroll(i32::MAX, client_w, client_h);
         }
         _ => {}
     }
