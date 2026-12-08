@@ -24,7 +24,7 @@ use windows::UI::Composition::{
     CompositionColorBrush, CompositionEffectSourceParameter, CompositionRoundedRectangleGeometry, Compositor,
     ContainerVisual, SpriteVisual,
 };
-use windows::Win32::Foundation::{E_INVALIDARG, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, E_INVALIDARG, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::Win32::System::WinRT::Graphics::Direct2D::{
@@ -35,9 +35,9 @@ use windows::Win32::System::WinRT::{
     CreateDispatcherQueueController, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT, DispatcherQueueOptions,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, DefWindowProcW, DestroyWindow, HTTRANSPARENT, MA_NOACTIVATE, SW_HIDE, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, ShowWindow, WM_MOUSEACTIVATE, WM_NCCREATE, WM_NCHITTEST, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CREATESTRUCTW, DefWindowProcW, DestroyWindow, HTTRANSPARENT, LWA_ALPHA, MA_NOACTIVATE, SW_HIDE, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SetLayeredWindowAttributes, ShowWindow, WM_MOUSEACTIVATE, WM_NCCREATE, WM_NCHITTEST, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{Error, GUID, HSTRING, Interface, PCWSTR, Result as WinResult};
 use windows_numerics::Vector2;
@@ -432,9 +432,14 @@ fn create_backdrop_window() -> WinResult<HWND> {
         "the Composition glass window",
     )?;
 
-    unsafe {
+    let hwnd = unsafe {
         crate::winapi::create_window(
-            WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP,
+            WS_EX_LAYERED
+                | WS_EX_TRANSPARENT
+                | WS_EX_TOOLWINDOW
+                | WS_EX_NOACTIVATE
+                | WS_EX_TOPMOST
+                | WS_EX_NOREDIRECTIONBITMAP,
             PCWSTR(class_name.as_ptr()),
             PCWSTR(wide("WinGlance glass").as_ptr()),
             WS_POPUP,
@@ -447,7 +452,21 @@ fn create_backdrop_window() -> WinResult<HWND> {
             instance,
             None,
         )
+    }?;
+    // The overlay above this window is layered and WS_EX_TRANSPARENT, so the
+    // system passes its mouse events to this window. A non-layered window that
+    // answers HTTRANSPARENT only passes the hit to windows in the same thread;
+    // the game underneath is in another process, so the glass would swallow
+    // the click. Layering the glass gives it the same documented cross-process
+    // pass-through. DirectComposition supports a layered target window, and
+    // SetLayeredWindowAttributes is required before a layered window can show.
+    if let Err(error) = unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA) } {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        return Err(error);
     }
+    Ok(hwnd)
 }
 
 unsafe extern "system" fn backdrop_wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
