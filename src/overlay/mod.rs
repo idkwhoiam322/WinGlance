@@ -70,13 +70,21 @@ use render::{
 /// How long an in-place content swap dissolves the previous frame into the
 /// new one (see `ContentFade`).
 const CONTENT_FADE_DURATION: Duration = Duration::from_millis(200);
+/// How long an in-place palette change fades the previous colors into the new
+/// ones (see `PaletteFade`). Matches the content dissolve so a track swap's
+/// frame blend and its palette settle together.
+const PALETTE_FADE_DURATION: Duration = CONTENT_FADE_DURATION;
+/// How long the persistent pill takes to ramp back to full opacity from an
+/// idle fade (see `BrightnessRestore`).
+const OPACITY_RESTORE_DURATION: Duration = Duration::from_millis(200);
 
 /// An in-place content cross-fade: the previous frame (the last rendered
 /// pixels) blends into the new content's frames over `CONTENT_FADE_DURATION`,
 /// so a track swap reads as a dissolve instead of a hard cut. Only valid
 /// while the pill renders the same static frame size (Phase::Shown, no hover
-/// morph); `render_layered` ends the fade the moment either changes, and the
-/// next frame renders the new content plainly.
+/// morph or pinned-expanded hover at rest); `render_layered` ends the fade
+/// the moment the size changes, and the next frame renders the new content
+/// plainly.
 struct ContentFade {
     /// When the fade started.
     start: Instant,
@@ -85,6 +93,73 @@ struct ContentFade {
     /// The previous frame's dimensions.
     from_w: usize,
     from_h: usize,
+}
+
+/// An in-place palette change: the previously displayed colors fade into the
+/// newly resolved ones over `PALETTE_FADE_DURATION`, so the accent, aura, fill
+/// tint, progress bar, comet and glass tint settle together instead of
+/// jumping. Either endpoint may be `None` when a pill gains or loses its
+/// artwork palette; the fill tint ramps its weight to match.
+struct PaletteFade {
+    /// When the fade started.
+    start: Instant,
+    /// The palette displayed when the fade started.
+    from: Option<Palette>,
+    /// The newly resolved palette the fade is heading to.
+    to: Option<Palette>,
+}
+
+/// The persistent pill's opacity restore after an idle fade: ramps from the
+/// alpha that was actually on screen back to full, so hovering the pill or
+/// refreshing its content never snaps brightness.
+struct BrightnessRestore {
+    /// When the restore started.
+    start: Instant,
+    /// Window opacity when the restore started (`frame().alpha`).
+    from_alpha: f32,
+}
+
+/// The decoded artwork a content event displays, plus its contained size
+/// (the same pair `TrackInfo` carries). Track pills carry the worker's
+/// decode; state pills reuse the cached track's for the source. Shared by
+/// the render path's pre-glass resolution and `draw_pixels`, so both always
+/// pick the same cover.
+type ArtworkSource = (Option<Arc<[u8]>>, Option<(u16, u16)>);
+
+/// The artwork a content event displays, resolved against the track cache.
+pub(super) fn artwork_of(content: &MediaEvent, track_cache: &HashMap<SourceIdentity, TrackInfo>) -> ArtworkSource {
+    match content {
+        MediaEvent::TrackChanged(track) => (track.decoded_art.clone(), track.decoded_art_size),
+        MediaEvent::PlaybackStateChanged(_, source_app) => {
+            if source_app.is_empty() {
+                (None, None)
+            } else {
+                match track_cache.get(source_app) {
+                    Some(track) => (track.decoded_art.clone(), track.decoded_art_size),
+                    None => (None, None),
+                }
+            }
+        }
+        MediaEvent::SessionRejected { .. }
+        | MediaEvent::SourceGone { .. }
+        | MediaEvent::WorkerFailed { .. }
+        | MediaEvent::ArtworkBudgetExceeded
+        | MediaEvent::ProgressChanged { .. } => (None, None),
+    }
+}
+
+/// Channel-wise mix of two RGBA colors, used by the palette fade. Alpha is
+/// mixed too so a palette's presence can ramp smoothly against the fallback
+/// accent.
+fn blend_color(from: [u8; 4], to: [u8; 4], t: f32) -> [u8; 4] {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+    [
+        mix(from[0], to[0]),
+        mix(from[1], to[1]),
+        mix(from[2], to[2]),
+        mix(from[3], to[3]),
+    ]
 }
 
 const TIMER_DEBOUNCE: usize = 1;
@@ -314,7 +389,10 @@ struct ChromeKey {
     // refilling a 2 px band instead of invalidating the whole cache per
     // pixel-step.
     high_contrast: bool,
+    /// The palette actually painted this frame (a blend while `PaletteFade`
+    /// runs) plus how present it is; the fill tint reads both.
     palette: Option<([u8; 4], [u8; 4])>,
+    palette_presence: f32,
     background_color: [u8; 4],
     text_color: [u8; 4],
     accent_color: [u8; 4],
@@ -522,6 +600,7 @@ fn reduce_overlay_batch(batch: Vec<Arc<MediaEvent>>, now: Instant) -> ReducedOve
 /// Pure render decision for the end of `tick`. Sampling/mutation happens in
 /// the tick shell; this predicate only says whether those sampled changes
 /// require a new raster/upload.
+#[allow(clippy::too_many_arguments)]
 fn should_render_this_tick(
     layout_flipped: bool,
     phase_animating: bool,
@@ -529,9 +608,19 @@ fn should_render_this_tick(
     marquee_moved: bool,
     bar_moved: bool,
     persistent_fade: bool,
+    palette_fade: bool,
+    brightness_restore: bool,
     comet_live: bool,
 ) -> bool {
-    layout_flipped || phase_animating || hover_morph || marquee_moved || bar_moved || persistent_fade || comet_live
+    layout_flipped
+        || phase_animating
+        || hover_morph
+        || marquee_moved
+        || bar_moved
+        || persistent_fade
+        || palette_fade
+        || brightness_restore
+        || comet_live
 }
 
 #[cfg(test)]
@@ -541,13 +630,13 @@ mod pure_stage_tests {
     #[test]
     fn render_predicate_stays_idle_until_one_stage_is_dirty() {
         assert!(!should_render_this_tick(
-            false, false, false, false, false, false, false
+            false, false, false, false, false, false, false, false, false
         ));
-        for index in 0..7 {
-            let mut flags = [false; 7];
+        for index in 0..9 {
+            let mut flags = [false; 9];
             flags[index] = true;
             assert!(should_render_this_tick(
-                flags[0], flags[1], flags[2], flags[3], flags[4], flags[5], flags[6]
+                flags[0], flags[1], flags[2], flags[3], flags[4], flags[5], flags[6], flags[7], flags[8]
             ));
         }
     }
@@ -627,6 +716,10 @@ struct OverlayState {
     /// The in-place content cross-fade, while one is in flight (see
     /// `ContentFade`).
     content_fade: Option<ContentFade>,
+    /// The in-place palette fade, while one is in flight (see `PaletteFade`).
+    /// The target palette itself lives in `palette`; render consumers read the
+    /// blended view through `palette_for_frame`.
+    palette_fade: Option<PaletteFade>,
     content: Option<MediaEvent>,
     /// True only for the overlay-local no-media status card. The backing
     /// `MediaEvent` is a private render sentinel and never enters the event
@@ -738,6 +831,9 @@ struct OverlayState {
     /// state. The alpha drops to the idle level (0.25 * 255 = 64) after the
     /// dismiss timeout. Reset on hover, track change, or playback change.
     persistent_faded: bool,
+    /// The opacity ramp back to full while a restored pill has not settled
+    /// yet (see `BrightnessRestore`).
+    brightness_restore: Option<BrightnessRestore>,
     /// When true (PersistentCompact + hide_for_auto_compact_sources, foreground
     /// is fullscreen/listed), the pill collapses to fully hidden on its normal
     /// dismiss instead of fading to idle opacity. Set in `show_with_duration`
@@ -834,6 +930,12 @@ struct OverlayState {
     /// artwork re-decodes): the aura gradient and the accent recoloring read
     /// from here, so they always match the cover that is actually displayed.
     palette: Option<Palette>,
+    /// The palette attached to the current artwork, preferring the worker's
+    /// identity-stable palette. Cached so a state pill reusing a track's
+    /// artwork keeps that track's colors, and an unchanged cover never
+    /// re-derives the histogram. `palette` is the display target resolved
+    /// from this (see `ensure_art`).
+    artwork_palette: Option<Palette>,
     /// Identity (source, title, artist) of the track the progress state was
     /// seeded from by `apply_track_progress`. A re-show of the SAME track
     /// (held-content resume, dedup re-emit) must not re-seed the bar from the
@@ -1058,7 +1160,10 @@ pub(crate) fn preview_settings_change(hwnd: HWND, config: Config) {
         state.hover_expand = None;
         state.hover_expanded_once = false;
         state.hover_leave_at = None;
-        state.persistent_faded = false;
+        // A faded pill ramps back to full instead of snapping bright. The
+        // preview itself stays a hard refresh (geometry/caches are dropped
+        // below); only the opacity change is softened.
+        state.restore_full_opacity();
         state.persistent_collapse_on_dismiss = false;
         state.content_fade = None;
 
@@ -1381,7 +1486,7 @@ pub(crate) fn set_fade_persistent_pill(hwnd: HWND, enabled: bool) {
         }
         let state = &mut *state_ptr;
         state.config.overlay.fade_persistent_pill = enabled;
-        state.persistent_faded = false;
+        state.restore_full_opacity();
         info!("overlay fade_persistent_pill set to {enabled}");
         if !matches!(state.phase, Phase::Hidden | Phase::Collapsing(_)) {
             state.render();
@@ -1556,8 +1661,10 @@ impl OverlayState {
             hover_expanded_once: false,
             hover_leave_at: None,
             persistent_faded: false,
+            brightness_restore: None,
             persistent_collapse_on_dismiss: false,
             content_fade: None,
+            palette_fade: None,
             last_frame_w: 0,
             last_frame_h: 0,
             last_upload_x: i32::MIN,
@@ -1590,6 +1697,7 @@ impl OverlayState {
             decoded_art_size: None,
             decoded_art_source: None,
             palette: None,
+            artwork_palette: None,
             estimated_position_secs: None,
             progress_duration_secs: None,
             progress_rate: None,
@@ -1678,6 +1786,8 @@ impl OverlayState {
         self.content = Some(self.idle_event());
         self.content_palette = None;
         self.palette = None;
+        self.artwork_palette = None;
+        self.palette_fade = None;
         self.layout = LayoutMode::Compact;
         self.dismiss_at = None;
         self.hover_dismiss_at = None;
@@ -1686,11 +1796,15 @@ impl OverlayState {
         self.hover_expanded_once = false;
         self.hover_leave_at = None;
         self.persistent_faded = false;
+        self.brightness_restore = None;
         self.persistent_collapse_on_dismiss = false;
         self.content_fade = None;
         self.resolve_pill_text();
         self.reset_scroll();
-        self.phase = Phase::Shown;
+        // The idle card enters on the same opacity ramp as a full show: a
+        // compact layout has no geometry to grow, so this is a reveal, not a
+        // pop. With animations disabled the ramp completes on the first tick.
+        self.phase = Phase::Expanding(Instant::now());
         self.sync_anim_timer();
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
@@ -1758,22 +1872,159 @@ impl OverlayState {
     /// animation frame. The palette is derived from the same converted buffer
     /// (~0.1ms, only when a conversion happens), so no separate
     /// full-resolution decode is ever needed for color extraction.
+    ///
+    /// The worker's identity-stable palette wins when present: a re-encoded
+    /// thumbnail re-converts the buffer (different bytes, same cover) but
+    /// must not shift the accent colors. `palette` is the display target; a
+    /// change starts a `PaletteFade` from the colors currently on screen.
     fn ensure_art(&mut self, decoded: Option<&Arc<[u8]>>, size: Option<(u16, u16)>) {
         let same_art = artwork_same(self.decoded_art_source.as_deref(), decoded.map(|d| d.as_ref()))
             && self.decoded_art_size == size;
         if same_art {
+            // An unchanged cover can still arrive with the worker's palette
+            // after the decode (or a state pill can reuse a cached track's
+            // artwork); keep the cached colors attached instead of dropping
+            // them or re-deriving the histogram.
+            if let Some(worker) = self.content_palette {
+                self.artwork_palette = Some(worker);
+            }
+            self.set_palette_target(self.artwork_palette);
             return;
         }
         self.decoded_art = decoded.and_then(|arc| pm_bgra_to_rgba(arc));
         self.decoded_art_size = size;
         self.decoded_art_source = decoded.cloned();
-        // The worker's identity-stable palette wins when present: a re-encoded
-        // thumbnail re-converts the buffer (different bytes, same cover) but
-        // must not shift the accent colors. Without one (state pills, artless
-        // tracks) the palette is derived from the converted buffer as before.
-        self.palette = self
+        self.artwork_palette = self
             .content_palette
             .or_else(|| self.decoded_art.as_deref().and_then(crate::palette::palette_from_rgba));
+        self.set_palette_target(self.artwork_palette);
+    }
+
+    /// Resolves the artwork the given content displays and updates the
+    /// palette target. Called before the glass sync and the chrome key so
+    /// every consumer of the frame sees the same palette.
+    fn resolve_artwork_for(&mut self, content: &MediaEvent) {
+        let (decoded, decoded_size) = artwork_of(content, &self.track_cache);
+        self.ensure_art(decoded.as_ref(), decoded_size);
+    }
+
+    /// `resolve_artwork_for` for the content currently held in `self.content`.
+    fn resolve_artwork_for_content(&mut self) {
+        let (decoded, decoded_size) = match self.content.as_ref() {
+            Some(content) => artwork_of(content, &self.track_cache),
+            None => (None, None),
+        };
+        self.ensure_art(decoded.as_ref(), decoded_size);
+    }
+
+    /// Points the displayed palette at a new target. A change while animations
+    /// are enabled starts a fade from the colors currently on screen; the
+    /// previous palette (or its absence) is captured through
+    /// `palette_for_frame`, so a target change mid-fade continues from the
+    /// blended colors instead of restarting from the stale endpoint.
+    fn set_palette_target(&mut self, target: Option<Palette>) {
+        if self.palette == target {
+            return;
+        }
+        let from = self.palette_for_frame();
+        self.palette = target;
+        if crate::winutil::animations_enabled() && from != target {
+            self.palette_fade = Some(PaletteFade {
+                start: Instant::now(),
+                from,
+                to: target,
+            });
+        } else {
+            self.palette_fade = None;
+        }
+    }
+
+    /// Progress through the in-flight palette fade, or 1.0 when none runs.
+    fn palette_fade_unit(&self) -> f32 {
+        let Some(fade) = &self.palette_fade else {
+            return 1.0;
+        };
+        if !crate::winutil::animations_enabled() {
+            return 1.0;
+        }
+        render::smooth_unit(fade.start.elapsed().as_secs_f32() / PALETTE_FADE_DURATION.as_secs_f32())
+    }
+
+    /// The palette colors displayed on this frame: the target once the fade
+    /// completes, the blended intermediate colors while it runs. The aura and
+    /// accent consumers use `palette_or_accent_for_frame` /
+    /// `accent_for_frame` instead, which also fade palette presence.
+    fn palette_for_frame(&self) -> Option<Palette> {
+        let Some(fade) = &self.palette_fade else {
+            return self.palette;
+        };
+        let t = self.palette_fade_unit();
+        if t >= 1.0 {
+            return self.palette;
+        }
+        match (fade.from, fade.to) {
+            (Some(a), Some(b)) => Some(Palette {
+                primary: blend_color(a.primary, b.primary, t),
+                secondary: blend_color(a.secondary, b.secondary, t),
+            }),
+            // The colors stay at the outgoing endpoint while the tint weight
+            // drops to zero (see `palette_presence`).
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    /// How present the palette is on this frame (0..=1). A pill gaining or
+    /// losing its artwork palette fades the 16% fill tint and the
+    /// aura/accent fallback instead of snapping between the palette and the
+    /// configured accent.
+    fn palette_presence(&self) -> f32 {
+        let Some(fade) = &self.palette_fade else {
+            return if self.palette.is_some() { 1.0 } else { 0.0 };
+        };
+        let t = self.palette_fade_unit();
+        let from = if fade.from.is_some() { 1.0 } else { 0.0 };
+        let to = if fade.to.is_some() { 1.0 } else { 0.0 };
+        from + (to - from) * t
+    }
+
+    /// The accent color displayed on this frame, fading between the artwork
+    /// palette and the configured accent as palette presence changes.
+    fn accent_for_frame(&self, accent: [u8; 4]) -> [u8; 4] {
+        let presence = self.palette_presence();
+        self.palette_for_frame()
+            .map_or(accent, |palette| blend_color(palette.primary, accent, 1.0 - presence))
+    }
+
+    /// The aura/comet palette displayed on this frame, with both colors
+    /// fading between the artwork palette and the configured accent.
+    fn palette_or_accent_for_frame(&self, accent: [u8; 4]) -> Palette {
+        let presence = self.palette_presence();
+        let blend = |color: [u8; 4]| blend_color(color, accent, 1.0 - presence);
+        self.palette_for_frame().map_or(
+            Palette {
+                primary: accent,
+                secondary: accent,
+            },
+            |palette| Palette {
+                primary: blend(palette.primary),
+                secondary: blend(palette.secondary),
+            },
+        )
+    }
+
+    /// Ends the palette fade once its duration has elapsed. Called from
+    /// `render` so the tick that crosses the deadline still paints the exact
+    /// target colors once before the frame clock drops back to static.
+    fn finish_palette_fade_if_due(&mut self) {
+        let due = self
+            .palette_fade
+            .as_ref()
+            .is_some_and(|fade| !crate::winutil::animations_enabled() || fade.start.elapsed() >= PALETTE_FADE_DURATION);
+        if due {
+            self.palette_fade = None;
+        }
     }
 
     /// The key identifying one static-background raster: every input that can
@@ -1810,7 +2061,8 @@ impl OverlayState {
             buf_h,
             scale,
             high_contrast: crate::winutil::system_preferences().high_contrast,
-            palette: self.palette.map(|p| (p.primary, p.secondary)),
+            palette: self.palette_for_frame().map(|p| (p.primary, p.secondary)),
+            palette_presence: self.palette_presence(),
             background_color: a.background_color,
             text_color: a.text_color,
             accent_color: a.accent_color,
@@ -1860,6 +2112,8 @@ impl OverlayState {
         let animating = !matches!(self.phase, Phase::Shown)
             || self.hover_expand.is_some()
             || self.content_fade.is_some()
+            || self.palette_fade.is_some()
+            || self.brightness_restore.is_some()
             || self.persistent_fade_active();
         // The comet (or a paused breath) alone no longer buys refresh-rate
         // frames: a slow glow reads just as smoothly at ~15 Hz, which cuts a
@@ -1957,6 +2211,41 @@ impl OverlayState {
             && self
                 .dismiss_at
                 .is_some_and(|d| d.elapsed() < Duration::from_millis(FADE_DURATION_MS))
+    }
+
+    /// Ramps the shown pill back to full opacity after an idle fade, starting
+    /// from the alpha actually on screen. A no-op when the pill is already
+    /// bright or a restore is in flight (a second trigger must not restart the
+    /// ramp from 255 and stall it mid-way).
+    fn restore_full_opacity(&mut self) {
+        if self.brightness_restore.is_some() {
+            self.persistent_faded = false;
+            return;
+        }
+        if !self.persistent_faded {
+            return;
+        }
+        let from_alpha = self.frame().alpha as f32;
+        self.persistent_faded = false;
+        if crate::winutil::animations_enabled() && from_alpha < 255.0 {
+            self.brightness_restore = Some(BrightnessRestore {
+                start: Instant::now(),
+                from_alpha,
+            });
+        }
+    }
+
+    /// Ends the opacity restore once its duration has elapsed, so the final
+    /// fully-bright frame is painted (the tick that crosses the deadline
+    /// still sees the restore active and renders once more).
+    fn finish_brightness_restore_if_due(&mut self) {
+        let due = self
+            .brightness_restore
+            .as_ref()
+            .is_some_and(|restore| restore.start.elapsed() >= OPACITY_RESTORE_DURATION);
+        if due {
+            self.brightness_restore = None;
+        }
     }
 
     fn delete_anim_timer(&mut self) {
@@ -2929,11 +3218,17 @@ impl OverlayState {
         // A swap on a fully-static pill dissolves the previous frame into
         // the new content (see `ContentFade`) — the snapshot is the last
         // rendered frame, and the animation timer keeps the dissolve
-        // ticking. Any animated state (entrance, collapse, hover morph)
-        // swaps instantly instead — and so does every swap while system
+        // ticking. A hover-pinned pill at rest keeps the same frame size, so
+        // it dissolves too; a leg still in flight, an entrance or a collapse
+        // swaps instantly instead (the geometry masks the cut, and the
+        // palette fades separately). Every swap snaps while system
         // preferences disable animation.
+        let hover_at_rest = self
+            .hover_expand
+            .as_ref()
+            .is_some_and(|hover| hover.done && hover.direction == MorphDirection::Expand);
         if matches!(self.phase, Phase::Shown)
-            && self.hover_expand.is_none()
+            && (self.hover_expand.is_none() || hover_at_rest)
             && !self.frame_scratch.is_empty()
             && crate::winutil::animations_enabled()
         {
@@ -2974,12 +3269,16 @@ impl OverlayState {
             Some(MediaEvent::TrackChanged(track)) => track.palette,
             _ => None,
         };
+        // Resolve the new artwork before the frame is composed so a palette
+        // change starts its own fade and the glass tint, chrome key and pixel
+        // pass all read the same palette frame.
+        self.resolve_artwork_for_content();
         self.resolve_pill_text();
         self.reset_scroll();
         // Persistent-compact: a content refresh restores full opacity and
         // restarts the fade timer.
         if self.config.overlay.layout == LayoutMode::PersistentCompact {
-            self.persistent_faded = false;
+            self.restore_full_opacity();
         }
         if let Some(deadline) = self.dismiss_at {
             self.dismiss_at = Some(deadline.max(Instant::now() + min_visible));
@@ -2993,8 +3292,10 @@ impl OverlayState {
         if matches!(self.phase, Phase::Collapsing(_)) {
             let now = Instant::now();
             self.phase = Phase::Expanding(now);
-            self.sync_anim_timer();
         }
+        // A palette fade can start even when the content dissolve is skipped
+        // (hover pinned, morph in flight); the timer must keep ticking it.
+        self.sync_anim_timer();
         self.render();
     }
 
@@ -3146,6 +3447,10 @@ impl OverlayState {
             Some(MediaEvent::TrackChanged(track)) => track.palette,
             _ => None,
         };
+        // Resolve the artwork before the phase/timer decision so a palette
+        // change starts fading right away (the entrance geometry masks the
+        // content cut, but the colors still settle smoothly).
+        self.resolve_artwork_for_content();
         self.resolve_pill_text();
         self.reset_scroll();
         let now = Instant::now();
@@ -3159,6 +3464,7 @@ impl OverlayState {
         self.hover_expanded_once = false;
         self.hover_leave_at = None;
         self.persistent_faded = false;
+        self.brightness_restore = None;
         self.content_fade = None;
         self.phase = if full_animation {
             Phase::Expanding(now)
@@ -3434,8 +3740,11 @@ impl OverlayState {
         // ShowWindow calls; re-assert visibility and topmost z-order while a
         // pill should be up. While the pill is fully shown this is throttled
         // to 1 Hz — the window state cannot meaningfully change every 4 ms.
-        let animating =
-            !matches!(self.phase, Phase::Shown) || self.hover_expand.is_some() || self.content_fade.is_some();
+        let animating = !matches!(self.phase, Phase::Shown)
+            || self.hover_expand.is_some()
+            || self.content_fade.is_some()
+            || self.palette_fade.is_some()
+            || self.brightness_restore.is_some();
         if !matches!(self.phase, Phase::Hidden)
             && (animating || self.last_reassert.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)))
         {
@@ -3499,7 +3808,10 @@ impl OverlayState {
             // Persistent-compact: hovering the pill restores full opacity and
             // restarts the fade timer for when the cursor leaves.
             if self.config.overlay.layout == LayoutMode::PersistentCompact && self.persistent_faded {
-                self.persistent_faded = false;
+                // Capture the on-screen alpha against the idle-fade anchor
+                // before moving the deadline; afterwards `frame` would read a
+                // fresh fade and see full opacity.
+                self.restore_full_opacity();
                 self.dismiss_at = Some(now + Duration::from_millis(self.config.overlay.duration_ms.max(500)));
                 debug!("persistent pill restored on hover");
             }
@@ -3915,6 +4227,8 @@ impl OverlayState {
             marquee_moved,
             bar_moved,
             self.persistent_fade_active(),
+            self.palette_fade.is_some(),
+            self.brightness_restore.is_some(),
             self.comet_live(),
         ) {
             self.render();
@@ -3930,6 +4244,12 @@ impl OverlayState {
         {
             self.render_count += 1;
         }
+        // Close out expired ramps before the frame is composed. The tick that
+        // crosses a deadline still saw the ramp active and called this render,
+        // so the exact target frame is painted once; the next tick drops back
+        // to the static cadence.
+        self.finish_palette_fade_if_due();
+        self.finish_brightness_restore_if_due();
         // The comet is painted while the sweep is live or the paused arc is
         // breathing; a stopped, hidden or idle-faded pill draws no comet. The
         // angle stays frozen during the paused breath, so the arc dims and
@@ -4123,6 +4443,22 @@ impl OverlayState {
                     let alpha = 255.0 - (255.0 - idle) * t;
                     FrameState {
                         alpha: alpha as u8,
+                        morph: None,
+                    }
+                } else if let Some(restore) = &self.brightness_restore {
+                    // Restore ramp after an idle fade: start from the alpha
+                    // that was actually painted, so a hover or refresh never
+                    // snaps the pill bright.
+                    let t = if crate::winutil::animations_enabled() {
+                        render::smooth_unit(
+                            restore.start.elapsed().as_secs_f32() / OPACITY_RESTORE_DURATION.as_secs_f32(),
+                        )
+                    } else {
+                        1.0
+                    };
+                    let alpha = restore.from_alpha + (255.0 - restore.from_alpha) * t;
+                    FrameState {
+                        alpha: alpha.round().clamp(0.0, 255.0) as u8,
                         morph: None,
                     }
                 } else {
@@ -4456,6 +4792,7 @@ impl OverlayState {
         // start bright, not inherit the stale faded flag — the siblings
         // (`show_with_duration`, `set_layout`, `show_sample`) reset it too.
         self.persistent_faded = false;
+        self.brightness_restore = None;
         // The two-sample hover gate reads the previous tick's cursor state;
         // a stale `true` frozen by the last shown pill would let the first
         // tick of the next showing arm its dismiss from one sample — the
@@ -4471,6 +4808,8 @@ impl OverlayState {
         self.decoded_art_size = None;
         self.decoded_art_source = None;
         self.palette = None;
+        self.artwork_palette = None;
+        self.palette_fade = None;
         self.content_palette = None;
         self.marquee_strips = [None, None, None, None];
         self.pill_text = None;
@@ -4717,6 +5056,11 @@ impl OverlayState {
         }
         self.content_rev += 1;
         self.content = Some(content);
+        self.content_palette = match &self.content {
+            Some(MediaEvent::TrackChanged(track)) => track.palette,
+            _ => None,
+        };
+        self.resolve_artwork_for_content();
         self.resolve_pill_text();
         self.reset_scroll();
         let now = Instant::now();
@@ -4731,8 +5075,12 @@ impl OverlayState {
         self.hover_expand = None;
         self.hover_expanded_once = false;
         self.hover_leave_at = None;
+        self.persistent_faded = false;
+        self.brightness_restore = None;
         self.content_fade = None;
-        self.phase = Phase::Light(now);
+        // The sample enters through the same grow/reveal as a real show; a
+        // compact layout only fades, an expanded one grows into place.
+        self.phase = Phase::Expanding(now);
         self.sync_anim_timer();
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
@@ -5235,7 +5583,10 @@ mod tests {
         state.show_idle();
 
         assert!(state.idle_content);
-        assert!(matches!(state.phase, Phase::Shown));
+        assert!(
+            matches!(state.phase, Phase::Expanding(_)),
+            "the idle card enters through the same reveal ramp as a show"
+        );
         assert_eq!(state.layout, LayoutMode::Compact);
         assert!(matches!(
             state.content.as_ref(),
@@ -5550,12 +5901,129 @@ mod tests {
         state.ensure_art(Some(&blue), None);
         assert_eq!(state.decoded_art, before);
         assert_eq!(state.palette, Some(worker_palette));
+        // A worker palette that arrives for an already-converted cover (the
+        // early return) must still re-target the colors: the cache keys the
+        // conversion, not the palette decision.
+        let late_palette = Palette {
+            primary: [0x77, 0x88, 0x99, 0xFF],
+            secondary: [0xAA, 0xBB, 0xCC, 0xFF],
+        };
+        state.content_palette = Some(late_palette);
+        state.ensure_art(Some(&blue), None);
+        assert_eq!(state.decoded_art, before, "the cover stays cached");
+        assert_eq!(
+            state.palette,
+            Some(late_palette),
+            "an unchanged cover with a new worker palette must re-target"
+        );
         // A state pill (no track palette) with NEW art derives again.
         state.content_palette = None;
         let yellow = pm_art([240, 220, 40]);
         state.ensure_art(Some(&yellow), None);
-        assert_ne!(state.palette, Some(worker_palette));
+        assert_ne!(state.palette, Some(late_palette));
         assert!(state.palette.is_some());
+    }
+
+    #[test]
+    fn palette_changes_fade_through_intermediate_colors() {
+        let mut state = OverlayState::new(Config::default(), EventQueue::default());
+        let red = Palette {
+            primary: [255, 0, 0, 255],
+            secondary: [200, 0, 0, 255],
+        };
+        let blue = Palette {
+            primary: [0, 0, 255, 255],
+            secondary: [0, 0, 200, 255],
+        };
+        state.palette = Some(red);
+        state.set_palette_target(Some(blue));
+        let fade = state.palette_fade.as_ref().expect("a palette swap must fade");
+        assert_eq!(fade.from, Some(red));
+        assert_eq!(fade.to, Some(blue));
+
+        // Mid-flight the frame sees a blend of both endpoints, not a jump.
+        state.palette_fade.as_mut().unwrap().start = Instant::now() - PALETTE_FADE_DURATION / 2;
+        let mid = state.palette_for_frame().expect("both endpoints carry colors");
+        assert!(mid.primary[0] > 0 && mid.primary[0] < 255, "red ramps out");
+        assert!(mid.primary[2] > 0 && mid.primary[2] < 255, "blue ramps in");
+        assert!(
+            (state.palette_presence() - 1.0).abs() < f32::EPSILON,
+            "both endpoints have a palette, so presence stays full"
+        );
+
+        // The fade settles on the exact target, then clears.
+        state.palette_fade.as_mut().unwrap().start = Instant::now() - PALETTE_FADE_DURATION;
+        assert_eq!(state.palette_for_frame(), Some(blue));
+        state.finish_palette_fade_if_due();
+        assert!(state.palette_fade.is_none());
+        assert_eq!(state.palette_for_frame(), Some(blue));
+    }
+
+    #[test]
+    fn palette_presence_ramps_between_accent_and_cover() {
+        let mut state = OverlayState::new(Config::default(), EventQueue::default());
+        let accent = state.config.appearance.accent_color;
+        assert_eq!(
+            state.palette_or_accent_for_frame(accent).primary,
+            accent,
+            "a palette-less pill glows in the configured accent"
+        );
+        let cover = Palette {
+            primary: [10, 200, 40, 255],
+            secondary: [0, 120, 20, 255],
+        };
+        state.set_palette_target(Some(cover));
+        state.palette_fade.as_mut().unwrap().start = Instant::now() - PALETTE_FADE_DURATION / 2;
+        let presence = state.palette_presence();
+        assert!(
+            presence > 0.0 && presence < 1.0,
+            "gaining a palette must ramp its presence, got {presence}"
+        );
+        let shown = state.palette_or_accent_for_frame(accent);
+        assert_ne!(shown.primary, accent, "the cover color must already tint");
+        assert_ne!(shown.primary, cover.primary, "the accent must still contribute");
+        // Losing the palette ramps the other way through the same field.
+        state.set_palette_target(None);
+        state.palette_fade.as_mut().unwrap().start = Instant::now() - PALETTE_FADE_DURATION / 2;
+        let presence = state.palette_presence();
+        assert!(
+            presence > 0.0 && presence < 1.0,
+            "losing a palette must ramp its presence, got {presence}"
+        );
+    }
+
+    #[test]
+    fn idle_fade_restores_through_the_painted_alpha() {
+        let mut config = Config::default();
+        config.overlay.layout = LayoutMode::PersistentCompact;
+        config.overlay.fade_persistent_pill = true;
+        let mut state = OverlayState::new(config, EventQueue::default());
+        state.phase = Phase::Shown;
+        state.persistent_faded = true;
+        state.dismiss_at = Some(Instant::now() - Duration::from_millis(600));
+        assert_eq!(
+            state.frame().alpha,
+            64,
+            "a finished idle fade rests at the idle opacity"
+        );
+
+        state.restore_full_opacity();
+        assert!(!state.persistent_faded);
+        let restore = state.brightness_restore.as_ref().expect("the restore must ramp");
+        assert_eq!(
+            restore.from_alpha, 64.0,
+            "the ramp must start from the alpha actually painted"
+        );
+        state.brightness_restore.as_mut().unwrap().start = Instant::now() - OPACITY_RESTORE_DURATION / 2;
+        let mid = state.frame().alpha;
+        assert!(
+            mid > 64 && mid < 255,
+            "mid-restore opacity {mid} must sit between idle and full"
+        );
+        state.brightness_restore.as_mut().unwrap().start = Instant::now() - OPACITY_RESTORE_DURATION;
+        state.finish_brightness_restore_if_due();
+        assert!(state.brightness_restore.is_none());
+        assert_eq!(state.frame().alpha, 255);
     }
 
     #[test]
@@ -8244,7 +8712,10 @@ mod tests {
             state.content.as_ref(),
             Some(MediaEvent::TrackChanged(track)) if track.title == "No media playing"
         ));
-        assert!(matches!(state.phase, Phase::Shown));
+        assert!(
+            matches!(state.phase, Phase::Expanding(_)),
+            "the retired tombstone must hand over to the idle card's reveal"
+        );
     }
 
     #[test]
@@ -10056,6 +10527,52 @@ mod tests {
     }
 
     #[test]
+    fn content_update_cross_fades_on_a_hover_pinned_pill() {
+        // A pinned-expanded hover is at rest at a stable frame size, so a
+        // content refresh dissolves in place. A morph leg still in flight
+        // keeps the size moving and masks the hard cut instead.
+        let mut state = OverlayState::new(Config::default(), EventQueue::default());
+        state.layout = LayoutMode::Expanded;
+        state.phase = Phase::Shown;
+        state.content = Some(MediaEvent::TrackChanged(track_for("spotify", "One", "Artist")));
+        state.hover_expand = Some(HoverExpand {
+            // Settled pinned expansion: the leg is over, the pill rests at the
+            // expanded size (a fresh `start` would still be springing).
+            start: Instant::now() - Duration::from_secs(2),
+            direction: MorphDirection::Expand,
+            from: 1.0,
+            velocity: 0.0,
+            done: true,
+        });
+        state.render();
+        state.update_content(
+            MediaEvent::TrackChanged(track_for("spotify", "Two", "Artist")),
+            Duration::from_secs(5),
+        );
+        assert!(
+            state.content_fade.is_some(),
+            "a pinned-expanded pill must dissolve its content"
+        );
+
+        // Drop the fade and re-render so the next snapshot exists; a mid-leg
+        // morph must swap instantly.
+        state.content_fade = None;
+        state.hover_expand = Some(HoverExpand {
+            start: Instant::now(),
+            direction: MorphDirection::Expand,
+            from: 0.0,
+            velocity: 0.0,
+            done: false,
+        });
+        state.render();
+        state.update_content(
+            MediaEvent::TrackChanged(track_for("spotify", "Three", "Artist")),
+            Duration::from_secs(5),
+        );
+        assert!(state.content_fade.is_none(), "an in-flight morph must mask the swap");
+    }
+
+    #[test]
     fn compact_icon_leaves_no_trace_at_the_morph_end() {
         // The morph model: the compact-mode icon (inline, after the
         // title, next to the playback symbol) must dissolve with the compact
@@ -10299,8 +10816,8 @@ mod tests {
         assert!(matches!(state.phase, Phase::Hidden));
         assert!(state.preview_if_hidden(), "a hidden pill must show a sample");
         assert!(
-            matches!(state.phase, Phase::Light(_)),
-            "the sample must take the light-up phase"
+            matches!(state.phase, Phase::Expanding(_)),
+            "the sample must take the grow/reveal entrance"
         );
 
         state.phase = Phase::Shown;
@@ -10338,8 +10855,8 @@ mod tests {
             "the sample must not inherit an in-flight hover morph"
         );
         assert!(
-            matches!(state.phase, Phase::Light(_)),
-            "the sample must take the light-up phase"
+            matches!(state.phase, Phase::Expanding(_)),
+            "the sample must take the grow/reveal entrance"
         );
     }
 

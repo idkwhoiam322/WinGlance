@@ -324,14 +324,17 @@ Composition surface behind that foreground:
    Gaussian blur, restrained palette-aware tint and rounded clip. The companion
    excludes the aura margin, never activates or accepts input, and fails closed
    to the normal solid renderer if Composition setup/update fails.
-2. `draw_pixels` resolves the artwork and converts the worker's decoded
-   premultiplied-BGRA buffer once per unique cover (`ensure_art`, keyed by
-   the decoded pixels), then draws the palette aura in the DIB margin, the body
-   wash and directional edge highlight, album art with its accent glow/rim, and
-   the vector playback glyph. In solid mode the body uses
-   `background_color[3]` (default 235); while Composition glass is active the
-   foreground body alpha is capped at a faint wash so it does not bury the live
-   blur. The aura/comet remain in the GDI foreground outside the glass clip.
+2. `render_layered` resolves the artwork and the display palette before it
+   synchronizes the glass companion, so the glass tint, the chrome cache key
+   and the pixel pass all read the same palette. `draw_pixels` then converts
+   the worker's decoded premultiplied-BGRA buffer once per unique cover
+   (`ensure_art`, keyed by the decoded pixels), and draws the palette aura in
+   the DIB margin, the body wash and directional edge highlight, album art
+   with its accent glow/rim, and the vector playback glyph. In solid mode the
+   body uses `background_color[3]` (default 235); while Composition glass is
+   active the foreground body alpha is capped at a faint wash so it does not
+   bury the live blur. The aura/comet remain in the GDI foreground outside
+   the glass clip.
 3. `draw_text_pixels` paints the title/artist/meta/source-app rows with GDI
    `DrawTextW` into a scratch DIB and composites them alpha-correctly; rows
    marquee-scroll only while their text overflows the visible band.
@@ -361,6 +364,21 @@ additionally capped by `max_tick_hz`). A fully static pill drops to a coarse
 pill does no per-frame drawing. Queueing a newer notification caps the
 remaining display time at 500 ms. What hovering does to the pill is described
 in "Hover behavior" below.
+
+State changes inside an already-shown pill fade; they never jump. A content
+swap on a static pill cross-dissolves the previous rendered frame into the new
+one over 200 ms. A palette change (a new cover, or a state pill reusing a
+track's art) fades every color consumer — aura, accent, progress bar, comet,
+body tint and the glass tint — from the colors actually on screen to the new
+ones over the same 200 ms, including when a palette appears or disappears
+(the tint weight ramps with it). A persistent-compact pill returning from its
+idle fade ramps brightness back from the alpha that was on screen. Since the
+content dissolve only makes sense at a fixed frame size, a swap during an
+entrance, collapse or hover leg takes a masked hard cut instead — the moving
+geometry hides it and the palette still fades on its own; palette changes and
+brightness restores keep their own timer while they run. Reduced-motion and
+High Contrast preferences, layout/geometry changes, glass material changes,
+and the Settings window stay instant.
 
 ### Frame clock
 

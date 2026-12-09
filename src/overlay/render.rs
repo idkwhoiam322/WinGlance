@@ -50,7 +50,7 @@ fn fade_elapsed(fade: &ContentFade) -> f32 {
     (fade.start.elapsed().as_secs_f32() / CONTENT_FADE_DURATION.as_secs_f32()).clamp(0.0, 1.0)
 }
 
-fn smooth_unit(t: f32) -> f32 {
+pub(super) fn smooth_unit(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
@@ -165,6 +165,11 @@ pub(super) fn render_layered(
     orbit_angle: Option<f32>,
     comet_intensity: f32,
 ) -> Result<()> {
+    // Resolve the artwork before anything reads the palette: the glass tint,
+    // the chrome cache key and the pixel pass must all see the same palette
+    // frame. The glass companion used to sync from the previous cover's tint
+    // because resolution lived inside `draw_pixels`.
+    state.resolve_artwork_for(content);
     let glass_requested = state.config.overlay.glass_effect;
     state
         .backdrop
@@ -347,10 +352,7 @@ pub(super) fn render_layered(
     // bar can never leave a stale tail, since no bar pixels were ever
     // baked).
     {
-        let aura_palette = state
-            .palette
-            .map(|p| p.primary)
-            .unwrap_or(state.config.appearance.accent_color);
+        let aura_palette = state.accent_for_frame(state.config.appearance.accent_color);
         draw_progress_bar(
             &mut scratch[..needed],
             buf_w as usize,
@@ -702,27 +704,10 @@ pub(super) fn draw_pixels(
     let radius = frame_radius(&state.config, scale, compact, morph);
     // Resolve the artwork that will be displayed and convert it (once per
     // unique cover) up front, so the aura palette below is ready and the
-    // cover is never shown stale. Track pills carry the worker's decode
-    // directly; state pills reuse the cached track's for the source.
-    let (decoded, decoded_size) = match content {
-        MediaEvent::TrackChanged(track) => (track.decoded_art.clone(), track.decoded_art_size),
-        MediaEvent::PlaybackStateChanged(_, source_app) => {
-            if source_app.is_empty() {
-                (None, None)
-            } else {
-                match state.track_cache.get(source_app) {
-                    Some(track) => (track.decoded_art.clone(), track.decoded_art_size),
-                    None => (None, None),
-                }
-            }
-        }
-        MediaEvent::SessionRejected { .. }
-        | MediaEvent::SourceGone { .. }
-        | MediaEvent::WorkerFailed { .. }
-        | MediaEvent::ArtworkBudgetExceeded
-        | MediaEvent::ProgressChanged { .. } => (None, None),
-    };
-    state.ensure_art(decoded.as_ref(), decoded_size);
+    // cover is never shown stale. `render_layered` already resolved it for
+    // the glass sync and the chrome key; this repeat is a cache-hit no-op
+    // that keeps direct `draw_pixels` callers (tests) self-contained.
+    state.resolve_artwork_for(content);
     let inset = state.aura_inset as usize;
     let pill_w = width.saturating_sub(inset * 2);
     let pill_h = height.saturating_sub(inset * 2);
@@ -730,10 +715,7 @@ pub(super) fn draw_pixels(
     // fading outside the pill boundary. Uses the decoded artwork's palette
     // when available; otherwise falls back to the config accent so even
     // palette-less pills (e.g. the sample) glow.
-    let aura_palette = state.palette.unwrap_or(Palette {
-        primary: state.config.appearance.accent_color,
-        secondary: state.config.appearance.accent_color,
-    });
+    let aura_palette = state.palette_or_accent_for_frame(state.config.appearance.accent_color);
     // The pill fill picks up a hint of the cover's hue when a palette is
     // available; palette-less pills (e.g. the sample) keep the configured
     // fill exactly. Single source shared with the text-row contrast checks
@@ -901,7 +883,7 @@ pub(super) fn draw_pixels(
             draw_art_tile(
                 pixels,
                 width,
-                state.palette,
+                state.palette_for_frame(),
                 state.config.appearance.accent_color,
                 tile.x as usize,
                 tile.y as usize,
@@ -1948,13 +1930,12 @@ pub(super) fn pill_fill_bg(state: &OverlayState) -> [u8; 4] {
     if crate::winutil::system_preferences().high_contrast {
         return crate::winutil::system_window_color();
     }
-    let mut fill = match state.palette {
-        Some(palette) => tinted_fill(
-            state.config.appearance.background_color,
-            palette.primary,
-            FILL_TINT_WEIGHT,
-        ),
-        None => state.config.appearance.background_color,
+    let tint_weight = FILL_TINT_WEIGHT * state.palette_presence();
+    let mut fill = match state.palette_for_frame() {
+        Some(palette) if tint_weight > 0.0 => {
+            tinted_fill(state.config.appearance.background_color, palette.primary, tint_weight)
+        }
+        _ => state.config.appearance.background_color,
     };
     if state.backdrop.active() {
         // Composition owns the material. This foreground layer contributes
@@ -1993,7 +1974,7 @@ pub(super) fn pill_accent_base(state: &OverlayState, appearance: &AppearanceConf
             0xFF,
         ];
     }
-    state.palette.map(|p| p.primary).unwrap_or(appearance.accent_color)
+    state.accent_for_frame(appearance.accent_color)
 }
 
 /// Relative luminance of an sRGB color, linearized per the WCAG 2.x formula
@@ -2635,7 +2616,7 @@ pub(super) fn draw_compact_pill(
     // expanded pills must render the same accent, or the symbol visibly
     // changes color when the pill morphs between the two layouts.
     let accent = ensure_contrast(
-        state.palette.map(|p| p.primary).unwrap_or(appearance.accent_color),
+        state.accent_for_frame(appearance.accent_color),
         pill_fill_bg(state),
         TEXT_CONTRAST_AA,
     );
@@ -2670,7 +2651,7 @@ pub(super) fn draw_compact_pill(
         draw_art_tile(
             pixels,
             width as usize,
-            state.palette,
+            state.palette_for_frame(),
             appearance.accent_color,
             art_x as usize,
             art_y as usize,
@@ -4546,10 +4527,7 @@ fn draw_orbit_comet_layer(state: &OverlayState, pixels: &mut [u8], frame: OrbitC
 
     let pill_w = frame.width - frame.inset * 2;
     let pill_h = frame.height - frame.inset * 2;
-    let palette = state.palette.unwrap_or(Palette {
-        primary: state.config.appearance.accent_color,
-        secondary: state.config.appearance.accent_color,
-    });
+    let palette = state.palette_or_accent_for_frame(state.config.appearance.accent_color);
     let radius = frame_radius(&state.config, frame.scale, frame.compact, frame.morph);
 
     draw_comet(
