@@ -20,6 +20,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use windows::Win32::Networking::WinHttp::{
     INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
     WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_CONTENT_TYPE,
@@ -41,6 +42,15 @@ const POSITION_FILE: &str = "persistentPlaybackPosition";
 const STATE_MAX_BYTES: u64 = 4 * 1024 * 1024;
 /// The position checkpoint is a few hundred bytes at most.
 const POSITION_MAX_BYTES: u64 = 64 * 1024;
+
+/// Metrolist rewrites the playback state roughly half a second after its SMTC
+/// track change becomes visible; a lookup started on that change can still see
+/// the previous queue. The fetch thread re-reads the state for up to this long
+/// (every read is capped and the thread stays short-lived) before reporting a
+/// state-side failure, so the common race resolves in one lookup instead of a
+/// worker retry.
+const STATE_SETTLE_BUDGET: Duration = Duration::from_millis(1200);
+const STATE_SETTLE_STEP: Duration = Duration::from_millis(100);
 
 const MAX_URL_LEN: usize = 2048;
 const MAX_COVER_BYTES: usize = 4 * 1024 * 1024;
@@ -113,22 +123,88 @@ impl CoverFailure {
     }
 }
 
+/// One completed lookup plus its phase timings, all measured on the fetch
+/// thread. `state` covers reading and matching the persisted files, `settle`
+/// is the part of `state` spent waiting for a stale snapshot to be replaced,
+/// and `http` covers the network fetch.
+pub(crate) struct CoverFetch {
+    pub(crate) result: Result<CoverArt, CoverFailure>,
+    pub(crate) state: Duration,
+    pub(crate) settle: Duration,
+    pub(crate) http: Duration,
+}
+
 pub(crate) struct CoverOutcome {
     pub(crate) query: CoverQuery,
     pub(crate) result: Result<CoverArt, CoverFailure>,
+    /// Set just before the thread is spawned, so the worker can log the whole
+    /// trigger-to-apply latency, including thread start and drain wait.
+    pub(crate) started_at: Instant,
+    pub(crate) state: Duration,
+    pub(crate) settle: Duration,
+    pub(crate) http: Duration,
 }
 
 /// Resolves the queue entry and fetches its image. Runs on the short-lived
 /// fallback thread, never on the worker thread.
-pub(crate) fn fetch_cover(query: &CoverQuery) -> Result<CoverArt, CoverFailure> {
-    let dir = state_dir().ok_or_else(|| CoverFailure::new("state-missing"))?;
-    let request = resolve_cover_from_dir(&dir, query)?;
-    let bytes = http_get(&request)?;
-    Ok(CoverArt {
-        bytes: Arc::from(bytes),
-        via: request.via,
-        host: request.host,
-    })
+pub(crate) fn fetch_cover(query: &CoverQuery) -> CoverFetch {
+    let state_started = Instant::now();
+    let mut settle = Duration::ZERO;
+    let request = (|| {
+        let dir = state_dir().ok_or_else(|| CoverFailure::new("state-missing"))?;
+        let deadline = state_started + STATE_SETTLE_BUDGET;
+        loop {
+            match resolve_cover_from_dir(&dir, query) {
+                Ok(request) => return Ok(request),
+                Err(failure) if state_failure_is_retryable(failure.reason) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(failure);
+                    }
+                    // A stale queue is the expected race: Metrolist is still
+                    // writing the snapshot this lookup started on.
+                    let step = STATE_SETTLE_STEP.min(deadline - now);
+                    std::thread::sleep(step);
+                    settle += step;
+                }
+                Err(failure) => return Err(failure),
+            }
+        }
+    })();
+    let state = state_started.elapsed();
+    let http_started = Instant::now();
+    match request {
+        Ok(request) => {
+            let result = http_get(&request).map(|bytes| CoverArt {
+                bytes: Arc::from(bytes),
+                via: request.via,
+                host: request.host,
+            });
+            CoverFetch {
+                result,
+                state,
+                settle,
+                http: http_started.elapsed(),
+            }
+        }
+        Err(failure) => CoverFetch {
+            result: Err(failure),
+            state,
+            settle,
+            http: Duration::ZERO,
+        },
+    }
+}
+
+/// State-side failures that a settle wait can clear: Metrolist may not have
+/// replaced the snapshot yet (`no-match`, `no-song`) or may be mid-write
+/// (`state-malformed`, `state-unreadable`, `state-missing`). Failures about
+/// the song itself (`ineligible`, `no-cover-url`) are final.
+fn state_failure_is_retryable(reason: &str) -> bool {
+    matches!(
+        reason,
+        "no-match" | "no-song" | "state-missing" | "state-malformed" | "state-unreadable"
+    )
 }
 
 /// Metrolist's Compose desktop runtime stores settings under the XDG config
@@ -1035,6 +1111,22 @@ mod tests {
         let dir = TempDir::new("missing");
         let failure = resolve_cover_from_dir(&dir.0, &query("Song", "Artist", None)).unwrap_err();
         assert_eq!(failure.reason, "state-missing");
+    }
+
+    #[test]
+    fn only_state_side_failures_wait_for_a_settle() {
+        for reason in [
+            "no-match",
+            "no-song",
+            "state-missing",
+            "state-malformed",
+            "state-unreadable",
+        ] {
+            assert!(state_failure_is_retryable(reason), "{reason}");
+        }
+        for reason in ["ineligible", "no-cover-url", "ambiguous-match", "state-too-large"] {
+            assert!(!state_failure_is_retryable(reason), "{reason}");
+        }
     }
 }
 

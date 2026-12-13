@@ -319,12 +319,16 @@ const MAX_IN_FLIGHT_ARTWORK_BYTES: u64 = 64 * 1024 * 1024;
 /// respawn a thread on every event read.
 const METROLIST_COVER_CACHE_ENTRIES: usize = 8;
 const METROLIST_COVER_CACHE_BYTES: usize = 8 * 1024 * 1024;
-/// Retry delay for failures that can clear on their own (Metrolist rewrites
-/// its state files around a track change, and a network fetch can time out).
-/// Stable failures (no matching queue entry, ineligible track) wait longer;
-/// each still logs exactly one failure line per attempt.
-const METROLIST_COVER_TRANSIENT_TTL: Duration = Duration::from_secs(10);
+/// Retry delays. Retryable failures back off exponentially from a short first
+/// retry: a state-file race usually clears in about a second, and a network
+/// blip should not cost 30 s of a song. Stable failures wait five minutes.
+/// Failure memos are forgotten after ten minutes, so a later replay of the
+/// same identity starts with a fresh short retry instead of inheriting the
+/// previous attempt count.
+const METROLIST_COVER_RETRY_BASE: Duration = Duration::from_secs(1);
+const METROLIST_COVER_RETRY_CAP: Duration = Duration::from_secs(30);
 const METROLIST_COVER_STABLE_TTL: Duration = Duration::from_secs(300);
+const METROLIST_COVER_FAILURE_MEMORY: Duration = Duration::from_secs(600);
 /// At most two lookups exist at once; a rapid skip lets the older thread
 /// finish and its result is discarded by identity.
 const METROLIST_COVER_IN_FLIGHT_MAX: usize = 2;
@@ -370,12 +374,13 @@ fn set_active_session_sources(sources: Vec<String>) {
     }
 }
 
-/// Negative-cache entry for one Metrolist cover failure. The retry delay is
-/// stored per entry because a state-file race clears in seconds while an
-/// unresolvable track stays unresolved for the song.
+/// Negative-cache entry for one Metrolist cover failure. The retry delay grows
+/// per attempt because a state-file race clears in seconds while an unresolvable
+/// track stays unresolved for the song.
 struct CoverFailureMemo {
     at: Instant,
     ttl: Duration,
+    attempts: u32,
 }
 
 struct ListenerState {
@@ -1657,14 +1662,19 @@ impl ListenerState {
         };
         let tx = self.metrolist_cover_tx.clone();
         let signal_tx = self.signal_tx.clone();
+        let started_at = Instant::now();
         let thread_query = query.clone();
         let spawn = std::thread::Builder::new()
             .name("WinGlance-metrolist-cover".to_owned())
             .spawn(move || {
-                let result = crate::metrolist_cover::fetch_cover(&thread_query);
+                let fetch = crate::metrolist_cover::fetch_cover(&thread_query);
                 let _ = tx.send(CoverOutcome {
                     query: thread_query,
-                    result,
+                    result: fetch.result,
+                    started_at,
+                    state: fetch.state,
+                    settle: fetch.settle,
+                    http: fetch.http,
                 });
                 // Wake the worker so the result is drained before the next
                 // timeout. A full signal queue is harmless: the result
@@ -1698,6 +1708,13 @@ impl ListenerState {
         while let Ok(outcome) = self.metrolist_cover_rx.try_recv() {
             let key = outcome.query.key.clone();
             self.metrolist_cover_in_flight.remove(&key);
+            // `total` spans spawn through this drain; `state` includes the
+            // settle wait for a stale Metrolist snapshot; `http` is the
+            // network fetch. All three answer "where did the time go?".
+            let total_ms = outcome.started_at.elapsed().as_millis();
+            let state_ms = outcome.state.as_millis();
+            let settle_ms = outcome.settle.as_millis();
+            let http_ms = outcome.http.as_millis();
             match outcome.result {
                 Ok(art) => {
                     self.metrolist_cover_failures.remove(&key);
@@ -1713,12 +1730,12 @@ impl ListenerState {
                             "track-changed"
                         };
                         debug!(
-                            "metrolist cover fallback skipped | reason={reason} | state=cached | via={via} | host={host} | bytes={bytes} | title={:?} | artist={:?}",
+                            "metrolist cover fallback skipped | reason={reason} | state=cached | via={via} | host={host} | bytes={bytes} | total_ms={total_ms} | state_ms={state_ms} | settle_ms={settle_ms} | http_ms={http_ms} | title={:?} | artist={:?}",
                             key.title, key.artist
                         );
                     } else {
                         debug!(
-                            "metrolist cover fallback applied | state=refresh | via={via} | host={host} | bytes={bytes} | title={:?} | artist={:?}",
+                            "metrolist cover fallback applied | state=refresh | via={via} | host={host} | bytes={bytes} | total_ms={total_ms} | state_ms={state_ms} | settle_ms={settle_ms} | http_ms={http_ms} | title={:?} | artist={:?}",
                             key.title, key.artist
                         );
                         for session in targets {
@@ -1732,11 +1749,11 @@ impl ListenerState {
                     self.record_metrolist_cover_failure(key.clone(), failure.reason);
                     match failure.detail {
                         Some(detail) => debug!(
-                            "metrolist cover fallback failed | reason={} | detail={} | title={:?} | artist={:?}",
+                            "metrolist cover fallback failed | reason={} | detail={} | total_ms={total_ms} | state_ms={state_ms} | settle_ms={settle_ms} | http_ms={http_ms} | title={:?} | artist={:?}",
                             failure.reason, detail, key.title, key.artist
                         ),
                         None => debug!(
-                            "metrolist cover fallback failed | reason={} | title={:?} | artist={:?}",
+                            "metrolist cover fallback failed | reason={} | total_ms={total_ms} | state_ms={state_ms} | settle_ms={settle_ms} | http_ms={http_ms} | title={:?} | artist={:?}",
                             failure.reason, key.title, key.artist
                         ),
                     }
@@ -1806,7 +1823,7 @@ impl ListenerState {
 
     fn prune_metrolist_cover_failures(&mut self) {
         self.metrolist_cover_failures
-            .retain(|_, memo| memo.at.elapsed() < memo.ttl);
+            .retain(|_, memo| memo.at.elapsed() < METROLIST_COVER_FAILURE_MEMORY);
     }
 
     fn record_metrolist_cover_failure(&mut self, key: CoverKey, reason: &'static str) {
@@ -1822,11 +1839,16 @@ impl ListenerState {
                 self.metrolist_cover_failures.remove(&oldest);
             }
         }
+        let attempts = self
+            .metrolist_cover_failures
+            .get(&key)
+            .map_or(1, |memo| memo.attempts.saturating_add(1));
         self.metrolist_cover_failures.insert(
             key,
             CoverFailureMemo {
                 at: Instant::now(),
-                ttl: metrolist_cover_failure_ttl(reason),
+                ttl: metrolist_cover_failure_ttl(reason, attempts),
+                attempts,
             },
         );
     }
@@ -3701,16 +3723,25 @@ fn drain_pending_to_channel(queue: &mut VecDeque<Arc<MediaEvent>>, output: &Sync
     false
 }
 
-/// Retry delay for a failed Metrolist cover lookup. State-file reads and
-/// network calls can fail transiently around a track change; a genuinely
-/// unresolvable identity should not respawn a thread every second.
-fn metrolist_cover_failure_ttl(reason: &str) -> Duration {
+/// Retry delay for a failed Metrolist cover lookup. State-file races and
+/// network blips retry quickly and back off, so a track that arrives while
+/// Metrolist is still writing its queue gets its cover within a second or two
+/// instead of after a fixed 30 s. Failures that cannot heal on retry (an
+/// ineligible entry, an ambiguous match) wait five minutes.
+fn metrolist_cover_failure_ttl(reason: &str, attempts: u32) -> Duration {
     match reason {
-        "state-missing" | "state-malformed" | "state-unreadable" | "state-too-large" | "timeout" | "http-open"
-        | "http-connect" | "http-send" | "http-receive" | "http-read" => METROLIST_COVER_TRANSIENT_TTL,
-        "http-status" | "no-match" => Duration::from_secs(30),
+        "no-match" | "no-song" | "state-missing" | "state-malformed" | "state-unreadable" | "timeout" | "http-open"
+        | "http-connect" | "http-send" | "http-receive" | "http-read" | "http-options" | "http-status" => {
+            metrolist_cover_retry_delay(attempts)
+        }
         _ => METROLIST_COVER_STABLE_TTL,
     }
+}
+
+/// 1 s, 2 s, 4 s, ... capped at 30 s. `attempts` starts at one.
+fn metrolist_cover_retry_delay(attempts: u32) -> Duration {
+    let shift = attempts.saturating_sub(1).min(5);
+    (METROLIST_COVER_RETRY_BASE * (1u32 << shift)).min(METROLIST_COVER_RETRY_CAP)
 }
 
 /// Every field that is actually displayed, for diagnosable logs.
@@ -5249,6 +5280,21 @@ mod tests {
 
     fn sid(label: impl AsRef<str>) -> SourceIdentity {
         SourceIdentity::for_test(label)
+    }
+
+    #[test]
+    fn metrolist_cover_retry_backoff_starts_short_and_caps() {
+        let delays: Vec<u64> = (1..=8)
+            .map(|attempts| metrolist_cover_retry_delay(attempts).as_secs())
+            .collect();
+        assert_eq!(delays, vec![1, 2, 4, 8, 16, 30, 30, 30]);
+        assert_eq!(metrolist_cover_failure_ttl("no-match", 1), Duration::from_secs(1));
+        assert_eq!(metrolist_cover_failure_ttl("no-match", 99), METROLIST_COVER_RETRY_CAP);
+        assert_eq!(metrolist_cover_failure_ttl("ineligible", 1), METROLIST_COVER_STABLE_TTL);
+        assert_eq!(
+            metrolist_cover_failure_ttl("ambiguous-match", 1),
+            METROLIST_COVER_STABLE_TTL
+        );
     }
 
     #[test]
