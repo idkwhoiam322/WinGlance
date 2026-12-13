@@ -359,6 +359,7 @@ fn cover_url_for(song: &PersistedSong) -> Result<CoverRequest, CoverFailure> {
     }
     if let Some(thumbnail) = song.thumbnail.as_deref()
         && let Some((host, path)) = parse_cover_url(thumbnail)
+        && !has_webp_extension(&path)
     {
         return Ok(CoverRequest {
             host,
@@ -376,6 +377,17 @@ fn cover_url_for(song: &PersistedSong) -> Result<CoverRequest, CoverFailure> {
         path: format!("/vi/{id}/mqdefault.jpg"),
         via: "video-id",
     })
+}
+
+/// The artwork decoder supports JPEG/PNG only (WebP intentionally renders as
+/// a placeholder), and YouTube stores some music-video thumbnails only as
+/// `vi_webp/....webp`. Those URLs must not be fetched: the deterministic
+/// video-ID JPEG below is the same frame in a decodable format.
+fn has_webp_extension(path: &str) -> bool {
+    let path = path.split('?').next().unwrap_or(path);
+    path.rsplit('.')
+        .next()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("webp"))
 }
 
 fn parse_cover_url(url: &str) -> Option<(&'static str, String)> {
@@ -883,6 +895,21 @@ mod tests {
             "Shake It Off",
             "Taylor Swift",
             Some("http://evil.example/cover.jpg"),
+            Some(219.0),
+        );
+        let request = cover_url_for(&entry).unwrap();
+        assert_eq!(request.host, "i.ytimg.com");
+        assert_eq!(request.path, "/vi/sWMk8dwljFU/mqdefault.jpg");
+        assert_eq!(request.via, "video-id");
+    }
+
+    #[test]
+    fn webp_thumbnail_uses_the_video_id_jpeg_instead_of_failing() {
+        let entry = song(
+            "sWMk8dwljFU",
+            "Shake It Off",
+            "Taylor Swift - Topic",
+            Some("https://i.ytimg.com/vi_webp/sWMk8dwljFU/maxresdefault.webp"),
             Some(219.0),
         );
         let request = cover_url_for(&entry).unwrap();
