@@ -10,6 +10,7 @@ mod icon;
 mod localtime;
 mod logging;
 mod main_window;
+mod metrolist_cover;
 mod overlay;
 mod palette;
 mod positioner;

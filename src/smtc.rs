@@ -1,6 +1,7 @@
 use crate::events::{
     MediaEvent, PlaybackState, PlaybackType, SourceIdentity, TrackInfo, artwork_bytes, decode_artwork_pm,
 };
+use crate::metrolist_cover::{CoverKey, CoverOutcome, CoverQuery};
 use crate::palette::{Palette, palette_from_rgba};
 use anyhow::{Context, Result};
 use log::{debug, info, warn};
@@ -92,6 +93,11 @@ pub(crate) enum Signal {
     /// queue is saturated — that only costs latency, never the command,
     /// which the worker drains from the mailbox at its next turn anyway.
     ControlWake,
+    /// Best-effort wake-up posted by a finished Metrolist cover lookup. The
+    /// result channel is drained at the top of every loop turn; this signal
+    /// only shortens the up-to-2 s receive wait. Dropping it costs latency,
+    /// never the fetched bytes.
+    MetrolistCover,
 }
 
 struct SessionSubscription {
@@ -305,6 +311,24 @@ const OUTPUT_RETRY_CAP: usize = 256;
 /// approaches it.
 const MAX_IN_FLIGHT_ARTWORK_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Metrolist cover fallback bounds. The cache is tiny by design: at most a
+/// handful of recent identities survive a session recreation, and the byte
+/// cap keeps eight 4 MiB worst-case covers from holding a large share of the
+/// process memory. Failures are negatively cached per kind (see
+/// `metrolist_cover_failure_ttl`) so a track the queue cannot resolve does not
+/// respawn a thread on every event read.
+const METROLIST_COVER_CACHE_ENTRIES: usize = 8;
+const METROLIST_COVER_CACHE_BYTES: usize = 8 * 1024 * 1024;
+/// Retry delay for failures that can clear on their own (Metrolist rewrites
+/// its state files around a track change, and a network fetch can time out).
+/// Stable failures (no matching queue entry, ineligible track) wait longer;
+/// each still logs exactly one failure line per attempt.
+const METROLIST_COVER_TRANSIENT_TTL: Duration = Duration::from_secs(10);
+const METROLIST_COVER_STABLE_TTL: Duration = Duration::from_secs(300);
+/// At most two lookups exist at once; a rapid skip lets the older thread
+/// finish and its result is discarded by identity.
+const METROLIST_COVER_IN_FLIGHT_MAX: usize = 2;
+
 /// Minimum gap between two overflow warnings, so a hostile storm of rejected
 /// sessions cannot flood the log with one WARN per rejected session.
 const OVERFLOW_WARN_INTERVAL: Duration = Duration::from_secs(60);
@@ -344,6 +368,14 @@ fn set_active_session_sources(sources: Vec<String>) {
     if let Ok(mut guard) = list.lock() {
         *guard = sources;
     }
+}
+
+/// Negative-cache entry for one Metrolist cover failure. The retry delay is
+/// stored per entry because a state-file race clears in seconds while an
+/// unresolvable track stays unresolved for the song.
+struct CoverFailureMemo {
+    at: Instant,
+    ttl: Duration,
 }
 
 struct ListenerState {
@@ -544,6 +576,20 @@ struct ListenerState {
     /// in `sync_subscriptions`.
     palette_per_identity: HashMap<PaletteCacheKey, Palette>,
     palette_cache_order: VecDeque<PaletteCacheKey>,
+    /// Metrolist cover fallback bytes keyed by the exact SMTC identity that
+    /// lacked a thumbnail. Injected back by `hydrate_refresh_track` when
+    /// Metrolist recreates its session for the same song; bounded by entry
+    /// and byte caps. Only ever populated for the `Metrolist` source.
+    metrolist_cover_cache: HashMap<CoverKey, Arc<[u8]>>,
+    metrolist_cover_cache_order: VecDeque<CoverKey>,
+    metrolist_cover_cache_bytes: usize,
+    /// Recent lookup failures, negatively cached for a kind-dependent
+    /// retry delay; bounded at 32 entries.
+    metrolist_cover_failures: HashMap<CoverKey, CoverFailureMemo>,
+    /// Identities whose short-lived fetch thread is still running.
+    metrolist_cover_in_flight: HashSet<CoverKey>,
+    metrolist_cover_tx: mpsc::Sender<CoverOutcome>,
+    metrolist_cover_rx: mpsc::Receiver<CoverOutcome>,
 }
 
 /// The worker's config values, sampled once by the supervisor at each spawn.
@@ -971,6 +1017,7 @@ impl ListenerState {
         sync_com_budget: SyncComBudget,
         control_mailbox: Arc<Mutex<ControlMailbox>>,
     ) -> Self {
+        let (metrolist_cover_tx, metrolist_cover_rx) = mpsc::channel();
         Self {
             manager,
             output,
@@ -1018,6 +1065,13 @@ impl ListenerState {
             last_emit_at: HashMap::new(),
             palette_per_identity: HashMap::new(),
             palette_cache_order: VecDeque::new(),
+            metrolist_cover_cache: HashMap::new(),
+            metrolist_cover_cache_order: VecDeque::new(),
+            metrolist_cover_cache_bytes: 0,
+            metrolist_cover_failures: HashMap::new(),
+            metrolist_cover_in_flight: HashSet::new(),
+            metrolist_cover_tx,
+            metrolist_cover_rx,
             last_overflow_warn: None,
             heartbeat,
             live_generation,
@@ -1053,6 +1107,7 @@ impl ListenerState {
             // lands within one loop iteration (the loop wakes at least every
             // `SESSION_CHECK_INTERVAL`).
             self.drain_control()?;
+            self.drain_metrolist_cover();
             // Only the current worker generation may keep the heartbeat
             // fresh: a stale worker that wakes after being replaced must not
             // mask a stall in its successor.
@@ -1176,6 +1231,10 @@ impl ListenerState {
                 // turn; this arm only consumes the wake-up hint, which exists
                 // so a control push is applied promptly while the loop is
                 // blocked in its receive.
+            }
+            Signal::MetrolistCover => {
+                // The result channel is drained at the top of the next loop
+                // turn; this arm only consumes the wake-up hint.
             }
         }
         Ok(())
@@ -1503,6 +1562,17 @@ impl ListenerState {
             let label = track_label(merged);
             debug!("stale thumbnail dropped | reason=identity-switch | {label}");
         }
+        // Metrolist fallback: the app published no thumbnail for this exact
+        // identity, and a previous lookup already fetched one. Inject it here
+        // so a recreated session (or the deferred first pill) sees the cover
+        // without another network request. App-published art always wins:
+        // this only runs while `merged.artwork` is still empty.
+        if read_artwork
+            && merged.artwork.is_none()
+            && let Some(cached) = self.metrolist_cached_cover(merged)
+        {
+            merged.artwork = Some(cached);
+        }
         // App icon extraction: one icon per stable source identity.
         // Distinct AUMIDs that share a friendly label never share cache state.
         // The AUMID is read from the live session; the icon is
@@ -1533,7 +1603,232 @@ impl ListenerState {
                 merged.app_icon = cached;
             }
         }
+        // The fallback runs only when the app itself published no thumbnail;
+        // an app cover, a cached app cover, or a previous fallback hit above
+        // all suppress the lookup. `read_artwork=false` poll reads neither
+        // fetch nor clear art.
+        if read_artwork && merged.artwork.is_none() && !is_placeholder_like(merged) {
+            self.start_metrolist_cover(merged);
+        }
         stale_dropped
+    }
+
+    /// Cached Metrolist fallback bytes for the exact track identity, if any.
+    /// The source check keeps the cache scoped even if another app ever
+    /// publishes the same friendly label.
+    fn metrolist_cached_cover(&self, track: &TrackInfo) -> Option<Arc<[u8]>> {
+        if !crate::metrolist_cover::is_metrolist(&track.source_app) {
+            return None;
+        }
+        let key = CoverKey::new(&track.source_app, &track.title, &track.artist);
+        self.metrolist_cover_cache.get(&key).cloned()
+    }
+
+    /// Starts one short-lived lookup for a Metrolist track whose SMTC read
+    /// carried no thumbnail. The worker's synchronous state already proves
+    /// the need, so the thread does not re-check it; it only resolves the
+    /// persisted queue and fetches. Results are applied by identity when they
+    /// come back, never assumed current.
+    fn start_metrolist_cover(&mut self, track: &TrackInfo) {
+        if !crate::metrolist_cover::is_metrolist(&track.source_app)
+            || track.artwork.is_some()
+            || track.title.trim().is_empty()
+        {
+            return;
+        }
+        let key = CoverKey::new(&track.source_app, &track.title, &track.artist);
+        if self.metrolist_cover_cache.contains_key(&key)
+            || self.metrolist_cover_in_flight.contains(&key)
+            || self.metrolist_cover_in_flight.len() >= METROLIST_COVER_IN_FLIGHT_MAX
+        {
+            return;
+        }
+        self.prune_metrolist_cover_failures();
+        if self
+            .metrolist_cover_failures
+            .get(&key)
+            .is_some_and(|memo| memo.at.elapsed() < memo.ttl)
+        {
+            return;
+        }
+        let query = CoverQuery {
+            key: key.clone(),
+            duration_secs: track.duration_secs,
+        };
+        let tx = self.metrolist_cover_tx.clone();
+        let signal_tx = self.signal_tx.clone();
+        let thread_query = query.clone();
+        let spawn = std::thread::Builder::new()
+            .name("WinGlance-metrolist-cover".to_owned())
+            .spawn(move || {
+                let result = crate::metrolist_cover::fetch_cover(&thread_query);
+                let _ = tx.send(CoverOutcome {
+                    query: thread_query,
+                    result,
+                });
+                // Wake the worker so the result is drained before the next
+                // timeout. A full signal queue is harmless: the result
+                // channel is polled at the top of every loop turn anyway.
+                let _ = signal_tx.try_send(Signal::MetrolistCover);
+            });
+        match spawn {
+            Ok(_) => {
+                self.metrolist_cover_in_flight.insert(key);
+                debug!(
+                    "metrolist cover fallback started | title={:?} | artist={:?} | duration={:?}s",
+                    track.title, track.artist, track.duration_secs
+                );
+            }
+            Err(error) => {
+                self.record_metrolist_cover_failure(key, "thread-spawn");
+                debug!(
+                    "metrolist cover fallback failed | reason=thread-spawn | detail={error} | title={:?} | artist={:?}",
+                    track.title, track.artist
+                );
+            }
+        }
+    }
+
+    /// Drains finished lookups at the top of each event-loop turn. Bytes are
+    /// cached under the queried identity, then a session that still shows that
+    /// identity without art is re-read with `read_artwork=true`; the normal
+    /// artwork-gain path emits the in-place pill refresh, including palette
+    /// derivation and the in-flight byte budget.
+    fn drain_metrolist_cover(&mut self) {
+        while let Ok(outcome) = self.metrolist_cover_rx.try_recv() {
+            let key = outcome.query.key.clone();
+            self.metrolist_cover_in_flight.remove(&key);
+            match outcome.result {
+                Ok(art) => {
+                    self.metrolist_cover_failures.remove(&key);
+                    let via = art.via;
+                    let host = art.host;
+                    let bytes = art.bytes.len();
+                    self.store_metrolist_cover(&key, art.bytes);
+                    let targets = self.metrolist_cover_refresh_targets(&key);
+                    if targets.is_empty() {
+                        let reason = if self.metrolist_cover_identity_has_art(&key) {
+                            "artwork-arrived"
+                        } else {
+                            "track-changed"
+                        };
+                        debug!(
+                            "metrolist cover fallback skipped | reason={reason} | state=cached | via={via} | host={host} | bytes={bytes} | title={:?} | artist={:?}",
+                            key.title, key.artist
+                        );
+                    } else {
+                        debug!(
+                            "metrolist cover fallback applied | state=refresh | via={via} | host={host} | bytes={bytes} | title={:?} | artist={:?}",
+                            key.title, key.artist
+                        );
+                        for session in targets {
+                            if let Err(error) = self.refresh_session(&session, true) {
+                                debug!("metrolist cover fallback refresh failed | {error:#}");
+                            }
+                        }
+                    }
+                }
+                Err(failure) => {
+                    self.record_metrolist_cover_failure(key.clone(), failure.reason);
+                    match failure.detail {
+                        Some(detail) => debug!(
+                            "metrolist cover fallback failed | reason={} | detail={} | title={:?} | artist={:?}",
+                            failure.reason, detail, key.title, key.artist
+                        ),
+                        None => debug!(
+                            "metrolist cover fallback failed | reason={} | title={:?} | artist={:?}",
+                            failure.reason, key.title, key.artist
+                        ),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Subscribed sessions whose committed state still shows the queried
+    /// identity with no art. A re-read through the normal refresh path is what
+    /// applies the bytes.
+    fn metrolist_cover_refresh_targets(&self, key: &CoverKey) -> Vec<GlobalSystemMediaTransportControlsSession> {
+        let mut targets = Vec::new();
+        for (session_key, subscription) in &self.subscriptions {
+            let Some(state) = self.states.get(session_key) else {
+                continue;
+            };
+            if state.source_app == key.source
+                && state.title == key.title
+                && state.artist == key.artist
+                && !state.has_artwork
+            {
+                targets.push(subscription.session.clone());
+            }
+        }
+        targets
+    }
+
+    fn metrolist_cover_identity_has_art(&self, key: &CoverKey) -> bool {
+        self.states.iter().any(|(_, state)| {
+            state.source_app == key.source
+                && state.title == key.title
+                && state.artist == key.artist
+                && state.has_artwork
+        }) || self
+            .last_track_per_source
+            .get(&key.source)
+            .is_some_and(|track| track.title == key.title && track.artist == key.artist && track.artwork.is_some())
+    }
+
+    fn store_metrolist_cover(&mut self, key: &CoverKey, bytes: Arc<[u8]>) {
+        let size = bytes.len();
+        if size > METROLIST_COVER_CACHE_BYTES {
+            return;
+        }
+        if let Some(old) = self.metrolist_cover_cache.remove(key) {
+            self.metrolist_cover_cache_bytes = self.metrolist_cover_cache_bytes.saturating_sub(old.len());
+            if let Some(position) = self.metrolist_cover_cache_order.iter().position(|entry| entry == key) {
+                self.metrolist_cover_cache_order.remove(position);
+            }
+        }
+        while !self.metrolist_cover_cache.is_empty()
+            && (self.metrolist_cover_cache.len() >= METROLIST_COVER_CACHE_ENTRIES
+                || self.metrolist_cover_cache_bytes + size > METROLIST_COVER_CACHE_BYTES)
+        {
+            let Some(oldest) = self.metrolist_cover_cache_order.pop_front() else {
+                break;
+            };
+            if let Some(old) = self.metrolist_cover_cache.remove(&oldest) {
+                self.metrolist_cover_cache_bytes = self.metrolist_cover_cache_bytes.saturating_sub(old.len());
+            }
+        }
+        self.metrolist_cover_cache.insert(key.clone(), bytes);
+        self.metrolist_cover_cache_bytes += size;
+        self.metrolist_cover_cache_order.push_back(key.clone());
+    }
+
+    fn prune_metrolist_cover_failures(&mut self) {
+        self.metrolist_cover_failures
+            .retain(|_, memo| memo.at.elapsed() < memo.ttl);
+    }
+
+    fn record_metrolist_cover_failure(&mut self, key: CoverKey, reason: &'static str) {
+        self.prune_metrolist_cover_failures();
+        const FAILURE_CACHE_CAP: usize = 32;
+        if self.metrolist_cover_failures.len() >= FAILURE_CACHE_CAP {
+            let oldest = self
+                .metrolist_cover_failures
+                .iter()
+                .min_by(|first, second| first.1.at.cmp(&second.1.at))
+                .map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                self.metrolist_cover_failures.remove(&oldest);
+            }
+        }
+        self.metrolist_cover_failures.insert(
+            key,
+            CoverFailureMemo {
+                at: Instant::now(),
+                ttl: metrolist_cover_failure_ttl(reason),
+            },
+        );
     }
 
     /// Classifies a same-source re-report as session-recreation noise using the
@@ -3404,6 +3699,18 @@ fn drain_pending_to_channel(queue: &mut VecDeque<Arc<MediaEvent>>, output: &Sync
         }
     }
     false
+}
+
+/// Retry delay for a failed Metrolist cover lookup. State-file reads and
+/// network calls can fail transiently around a track change; a genuinely
+/// unresolvable identity should not respawn a thread every second.
+fn metrolist_cover_failure_ttl(reason: &str) -> Duration {
+    match reason {
+        "state-missing" | "state-malformed" | "state-unreadable" | "state-too-large" | "timeout" | "http-open"
+        | "http-connect" | "http-send" | "http-receive" | "http-read" => METROLIST_COVER_TRANSIENT_TTL,
+        "http-status" | "no-match" => Duration::from_secs(30),
+        _ => METROLIST_COVER_STABLE_TTL,
+    }
 }
 
 /// Every field that is actually displayed, for diagnosable logs.

@@ -41,6 +41,7 @@ windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
     "Win32_System_Com",
     "Win32_System_DataExchange",
     "Win32_System_Diagnostics_Debug",
@@ -72,6 +73,9 @@ dirs = "5.0"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 log = "0.4"
 serde = { version = "1.0", features = ["derive"] }
+# Metrolist's persisted playback queue is JSON. The parser only reads the
+# fields the cover fallback needs and rejects anything over a 4 MiB cap.
+serde_json = "1.0"
 # Local wall-clock formatting for log prefixes, restart markers and history
 # rows. `time` replaces `chrono`, which is unmaintained (RUSTSEC-2026-0543).
 time = { version = "0.3", features = ["formatting", "local-offset"] }
