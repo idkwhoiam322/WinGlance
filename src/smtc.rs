@@ -1,7 +1,7 @@
 use crate::events::{
     MediaEvent, PlaybackState, PlaybackType, SourceIdentity, TrackInfo, artwork_bytes, decode_artwork_pm,
 };
-use crate::metrolist_cover::{CoverKey, CoverOutcome, CoverQuery};
+use crate::metrolist_cover::{CoverKey, CoverOutcome, CoverPrefetchOutcome, CoverQuery};
 use crate::palette::{Palette, palette_from_rgba};
 use anyhow::{Context, Result};
 use log::{debug, info, warn};
@@ -93,10 +93,10 @@ pub(crate) enum Signal {
     /// queue is saturated — that only costs latency, never the command,
     /// which the worker drains from the mailbox at its next turn anyway.
     ControlWake,
-    /// Best-effort wake-up posted by a finished Metrolist cover lookup. The
-    /// result channel is drained at the top of every loop turn; this signal
-    /// only shortens the up-to-2 s receive wait. Dropping it costs latency,
-    /// never the fetched bytes.
+    /// Best-effort wake-up posted by a finished Metrolist cover fallback or
+    /// next-entry prefetch lookup. The result channels are drained at the top
+    /// of every loop turn; this signal only shortens the up-to-2 s receive
+    /// wait. Dropping it costs latency, never the fetched bytes.
     MetrolistCover,
 }
 
@@ -332,6 +332,21 @@ const METROLIST_COVER_FAILURE_MEMORY: Duration = Duration::from_secs(600);
 /// At most two lookups exist at once; a rapid skip lets the older thread
 /// finish and its result is discarded by identity.
 const METROLIST_COVER_IN_FLIGHT_MAX: usize = 2;
+
+/// Prefetched next-entry covers are keyed by the queue's own song id, so a
+/// display-name mismatch with the upcoming SMTC read cannot lose the bytes.
+/// The cache is deliberately smaller than the fallback cache: one entry ahead
+/// is the normal working set, and the caps only bound a skip burst.
+const METROLIST_PREFETCH_ENTRIES: usize = 4;
+const METROLIST_PREFETCH_BYTES: usize = 8 * 1024 * 1024;
+/// A prefetch thread normally finishes within the state settle budget plus the
+/// HTTP timeouts. Past this age it is treated as lost so one wedged thread
+/// cannot disable prefetch for the rest of the worker's life.
+const METROLIST_PREFETCH_STALE: Duration = Duration::from_secs(10);
+/// An artwork-gain re-emit of the same track must not fetch the next cover
+/// twice. The TTL only dedupes that short follow-up; a later replay of the
+/// same track prefetches again because the queue may have changed.
+const METROLIST_PREFETCH_DONE_TTL: Duration = Duration::from_secs(60);
 
 /// Minimum gap between two overflow warnings, so a hostile storm of rejected
 /// sessions cannot flood the log with one WARN per rejected session.
@@ -605,6 +620,24 @@ struct ListenerState {
     metrolist_cover_in_flight: HashSet<CoverKey>,
     metrolist_cover_tx: mpsc::Sender<CoverOutcome>,
     metrolist_cover_rx: mpsc::Receiver<CoverOutcome>,
+    /// Cover bytes for the queue entry after the current Metrolist track,
+    /// keyed by the YouTube video id. `hydrate_refresh_track` injects by
+    /// display identity; the fallback lookup consumes these bytes after it
+    /// matches the queue entry, so a display-name difference cannot miss.
+    metrolist_prefetch_cache: HashMap<String, Arc<[u8]>>,
+    metrolist_prefetch_order: VecDeque<String>,
+    metrolist_prefetch_bytes: usize,
+    /// The current track's identity whose prefetch thread is running, and its
+    /// spawn time (the stale watchdog).
+    metrolist_prefetch_in_flight: Option<(CoverKey, Instant)>,
+    /// A track change that arrived while a prefetch was in flight. Newest wins;
+    /// it starts as soon as the in-flight result is drained.
+    metrolist_prefetch_pending: Option<CoverQuery>,
+    /// The last identity whose next-entry prefetch succeeded, so an
+    /// artwork-gain re-emit of the same track does not fetch twice.
+    metrolist_prefetch_done: Option<(CoverKey, Instant)>,
+    metrolist_prefetch_tx: mpsc::Sender<CoverPrefetchOutcome>,
+    metrolist_prefetch_rx: mpsc::Receiver<CoverPrefetchOutcome>,
 }
 
 /// The worker's config values, sampled once by the supervisor at each spawn.
@@ -1033,6 +1066,7 @@ impl ListenerState {
         control_mailbox: Arc<Mutex<ControlMailbox>>,
     ) -> Self {
         let (metrolist_cover_tx, metrolist_cover_rx) = mpsc::channel();
+        let (metrolist_prefetch_tx, metrolist_prefetch_rx) = mpsc::channel();
         Self {
             manager,
             output,
@@ -1088,6 +1122,14 @@ impl ListenerState {
             metrolist_cover_in_flight: HashSet::new(),
             metrolist_cover_tx,
             metrolist_cover_rx,
+            metrolist_prefetch_cache: HashMap::new(),
+            metrolist_prefetch_order: VecDeque::new(),
+            metrolist_prefetch_bytes: 0,
+            metrolist_prefetch_in_flight: None,
+            metrolist_prefetch_pending: None,
+            metrolist_prefetch_done: None,
+            metrolist_prefetch_tx,
+            metrolist_prefetch_rx,
             last_overflow_warn: None,
             heartbeat,
             live_generation,
@@ -1129,6 +1171,7 @@ impl ListenerState {
             self.clear_palette_carry_when_idle();
             self.drain_control()?;
             self.drain_metrolist_cover();
+            self.drain_metrolist_prefetch();
             // Only the current worker generation may keep the heartbeat
             // fresh: a stale worker that wakes after being replaced must not
             // mask a stall in its successor.
@@ -1680,10 +1723,12 @@ impl ListenerState {
         let signal_tx = self.signal_tx.clone();
         let started_at = Instant::now();
         let thread_query = query.clone();
+        // Snapshot the prefetched bytes so the lookup thread needs no lock.
+        let prefetched = self.metrolist_prefetch_cache.clone();
         let spawn = std::thread::Builder::new()
             .name("WinGlance-metrolist-cover".to_owned())
             .spawn(move || {
-                let fetch = crate::metrolist_cover::fetch_cover(&thread_query);
+                let fetch = crate::metrolist_cover::fetch_cover(&thread_query, &prefetched);
                 let _ = tx.send(CoverOutcome {
                     query: thread_query,
                     result: fetch.result,
@@ -1691,6 +1736,7 @@ impl ListenerState {
                     state: fetch.state,
                     settle: fetch.settle,
                     http: fetch.http,
+                    prefetched: fetch.prefetched,
                 });
                 // Wake the worker so the result is drained before the next
                 // timeout. A full signal queue is harmless: the result
@@ -1731,6 +1777,7 @@ impl ListenerState {
             let state_ms = outcome.state.as_millis();
             let settle_ms = outcome.settle.as_millis();
             let http_ms = outcome.http.as_millis();
+            let prefetched = outcome.prefetched;
             match outcome.result {
                 Ok(art) => {
                     self.metrolist_cover_failures.remove(&key);
@@ -1746,12 +1793,12 @@ impl ListenerState {
                             "track-changed"
                         };
                         debug!(
-                            "metrolist cover fallback skipped | reason={reason} | state=cached | via={via} | host={host} | bytes={bytes} | total_ms={total_ms} | state_ms={state_ms} | settle_ms={settle_ms} | http_ms={http_ms} | title={:?} | artist={:?}",
+                            "metrolist cover fallback skipped | reason={reason} | state=cached | via={via} | host={host} | bytes={bytes} | prefetch={prefetched} | total_ms={total_ms} | state_ms={state_ms} | settle_ms={settle_ms} | http_ms={http_ms} | title={:?} | artist={:?}",
                             key.title, key.artist
                         );
                     } else {
                         debug!(
-                            "metrolist cover fallback applied | state=refresh | via={via} | host={host} | bytes={bytes} | total_ms={total_ms} | state_ms={state_ms} | settle_ms={settle_ms} | http_ms={http_ms} | title={:?} | artist={:?}",
+                            "metrolist cover fallback applied | state=refresh | via={via} | host={host} | bytes={bytes} | prefetch={prefetched} | total_ms={total_ms} | state_ms={state_ms} | settle_ms={settle_ms} | http_ms={http_ms} | title={:?} | artist={:?}",
                             key.title, key.artist
                         );
                         for session in targets {
@@ -1776,6 +1823,166 @@ impl ListenerState {
                 }
             }
         }
+    }
+
+    /// Starts a one-entry-ahead prefetch for a Metrolist track that was just
+    /// shown. Resolution and networking run on a separate short-lived thread
+    /// so the current track's fallback and the worker loop never wait for it.
+    fn start_metrolist_prefetch(&mut self, track: &TrackInfo) {
+        if !crate::metrolist_cover::is_metrolist(&track.source_app) || track.title.trim().is_empty() {
+            return;
+        }
+        let key = CoverKey::new(&track.source_app, &track.title, &track.artist);
+        if self.metrolist_prefetch_recently_done(&key) {
+            return;
+        }
+        if let Some((in_flight, started)) = &self.metrolist_prefetch_in_flight {
+            if in_flight == &key {
+                return;
+            }
+            if started.elapsed() < METROLIST_PREFETCH_STALE {
+                self.metrolist_prefetch_pending = Some(CoverQuery {
+                    key,
+                    duration_secs: track.duration_secs,
+                });
+                return;
+            }
+        }
+        self.metrolist_prefetch_pending = None;
+        self.spawn_metrolist_prefetch(CoverQuery {
+            key,
+            duration_secs: track.duration_secs,
+        });
+    }
+
+    fn metrolist_prefetch_recently_done(&self, key: &CoverKey) -> bool {
+        self.metrolist_prefetch_done
+            .as_ref()
+            .is_some_and(|(done, at)| done == key && at.elapsed() < METROLIST_PREFETCH_DONE_TTL)
+    }
+
+    fn spawn_metrolist_prefetch(&mut self, query: CoverQuery) {
+        let tx = self.metrolist_prefetch_tx.clone();
+        let signal_tx = self.signal_tx.clone();
+        let started_at = Instant::now();
+        let thread_query = query.clone();
+        let spawn = std::thread::Builder::new()
+            .name("WinGlance-metrolist-prefetch".to_owned())
+            .spawn(move || {
+                let fetch = crate::metrolist_cover::fetch_next_cover(&thread_query);
+                let _ = tx.send(CoverPrefetchOutcome {
+                    query: thread_query,
+                    song_id: fetch.song_id,
+                    result: fetch.result,
+                    started_at,
+                    state: fetch.state,
+                    settle: fetch.settle,
+                    http: fetch.http,
+                });
+                // Wake the worker so the bytes are stored before the next
+                // track change can ask for them.
+                let _ = signal_tx.try_send(Signal::MetrolistCover);
+            });
+        match spawn {
+            Ok(_) => {
+                debug!(
+                    "metrolist cover prefetch started | title={:?} | artist={:?} | duration={:?}s",
+                    query.key.title, query.key.artist, query.duration_secs
+                );
+                self.metrolist_prefetch_in_flight = Some((query.key, started_at));
+            }
+            Err(error) => {
+                debug!(
+                    "metrolist cover prefetch failed | reason=thread-spawn | detail={error} | title={:?} | artist={:?}",
+                    query.key.title, query.key.artist
+                );
+            }
+        }
+    }
+
+    /// Drains finished next-entry lookups and starts a queued track change if
+    /// the in-flight slot is free. Successful bytes are stored under the next
+    /// entry's song id; the fallback consumes them on the next track change.
+    fn drain_metrolist_prefetch(&mut self) {
+        while let Ok(outcome) = self.metrolist_prefetch_rx.try_recv() {
+            if self
+                .metrolist_prefetch_in_flight
+                .as_ref()
+                .is_some_and(|(key, _)| key == &outcome.query.key)
+            {
+                self.metrolist_prefetch_in_flight = None;
+            }
+            let total_ms = outcome.started_at.elapsed().as_millis();
+            let state_ms = outcome.state.as_millis();
+            let settle_ms = outcome.settle.as_millis();
+            let http_ms = outcome.http.as_millis();
+            match outcome.result {
+                Ok(art) => {
+                    let Some(song_id) = outcome.song_id else {
+                        debug!(
+                            "metrolist cover prefetch failed | reason=no-song-id | total_ms={total_ms} | title={:?} | artist={:?}",
+                            outcome.query.key.title, outcome.query.key.artist
+                        );
+                        continue;
+                    };
+                    let via = art.via;
+                    let host = art.host;
+                    let bytes = art.bytes.len();
+                    self.store_metrolist_prefetch(song_id.clone(), art.bytes);
+                    self.metrolist_prefetch_done = Some((outcome.query.key, Instant::now()));
+                    debug!(
+                        "metrolist cover prefetch cached | song_id={song_id:?} | via={via} | host={host} | bytes={bytes} | total_ms={total_ms} | state_ms={state_ms} | settle_ms={settle_ms} | http_ms={http_ms}"
+                    );
+                }
+                Err(failure) => match failure.detail {
+                    Some(detail) => debug!(
+                        "metrolist cover prefetch failed | reason={} | detail={} | total_ms={total_ms} | state_ms={state_ms} | settle_ms={settle_ms} | http_ms={http_ms} | title={:?} | artist={:?}",
+                        failure.reason, detail, outcome.query.key.title, outcome.query.key.artist
+                    ),
+                    None => debug!(
+                        "metrolist cover prefetch failed | reason={} | total_ms={total_ms} | state_ms={state_ms} | settle_ms={settle_ms} | http_ms={http_ms} | title={:?} | artist={:?}",
+                        failure.reason, outcome.query.key.title, outcome.query.key.artist
+                    ),
+                },
+            }
+        }
+        if self.metrolist_prefetch_in_flight.is_some() {
+            return;
+        }
+        if let Some(query) = self.metrolist_prefetch_pending.take() {
+            // A pending track change may have already been satisfied by the
+            // outcome drained above (same identity); do not fetch twice.
+            if !self.metrolist_prefetch_recently_done(&query.key) {
+                self.spawn_metrolist_prefetch(query);
+            }
+        }
+    }
+
+    fn store_metrolist_prefetch(&mut self, song_id: String, bytes: Arc<[u8]>) {
+        let size = bytes.len();
+        if size > METROLIST_PREFETCH_BYTES {
+            return;
+        }
+        if let Some(old) = self.metrolist_prefetch_cache.remove(&song_id) {
+            self.metrolist_prefetch_bytes = self.metrolist_prefetch_bytes.saturating_sub(old.len());
+            if let Some(position) = self.metrolist_prefetch_order.iter().position(|entry| entry == &song_id) {
+                self.metrolist_prefetch_order.remove(position);
+            }
+        }
+        while !self.metrolist_prefetch_cache.is_empty()
+            && (self.metrolist_prefetch_cache.len() >= METROLIST_PREFETCH_ENTRIES
+                || self.metrolist_prefetch_bytes + size > METROLIST_PREFETCH_BYTES)
+        {
+            let Some(oldest) = self.metrolist_prefetch_order.pop_front() else {
+                break;
+            };
+            if let Some(old) = self.metrolist_prefetch_cache.remove(&oldest) {
+                self.metrolist_prefetch_bytes = self.metrolist_prefetch_bytes.saturating_sub(old.len());
+            }
+        }
+        self.metrolist_prefetch_cache.insert(song_id.clone(), bytes);
+        self.metrolist_prefetch_bytes += size;
+        self.metrolist_prefetch_order.push_back(song_id);
     }
 
     /// Subscribed sessions whose committed state still shows the queried
@@ -2158,6 +2365,7 @@ impl ListenerState {
             events.push(MediaEvent::TrackChanged(emitted));
             self.store_last_emitted_track(plan.merged.source_app.clone(), plan.merged.clone());
             self.last_emit_at.insert(plan.merged.source_app.clone(), Instant::now());
+            self.start_metrolist_prefetch(&plan.merged);
             next.deferred_at = None;
             next.deferred_for_stale_art = false;
         } else if plan.emit && plan.session_recreation {
@@ -2929,6 +3137,7 @@ impl ListenerState {
             emitted.art_generation = next_art_generation(self, &merged.source_app, emitted.decoded_art.as_deref());
             emitted.palette = self.palette_for_emit(&merged, emitted.decoded_art.as_deref());
             self.emit(MediaEvent::TrackChanged(emitted));
+            self.start_metrolist_prefetch(&merged);
             if let Some(state) = self.states.get_mut(&key) {
                 state.deferred_at = None;
                 state.deferred_for_stale_art = false;
@@ -5344,6 +5553,61 @@ mod tests {
             metrolist_cover_failure_ttl("ambiguous-match", 1),
             METROLIST_COVER_STABLE_TTL
         );
+    }
+
+    #[test]
+    fn metrolist_prefetch_cache_is_bounded_and_keeps_recent_entries() {
+        let mut state = listener_state_for_exclusion_tests();
+        let bytes: Arc<[u8]> = Arc::from(&[1u8, 2, 3][..]);
+        for id in ["AAAAAAAAAAA", "BBBBBBBBBBB", "CCCCCCCCCCC", "DDDDDDDDDDD"] {
+            state.store_metrolist_prefetch(id.to_owned(), bytes.clone());
+        }
+        assert_eq!(state.metrolist_prefetch_cache.len(), METROLIST_PREFETCH_ENTRIES);
+        state.store_metrolist_prefetch("EEEEEEEEEEE".to_owned(), bytes.clone());
+        assert_eq!(state.metrolist_prefetch_cache.len(), METROLIST_PREFETCH_ENTRIES);
+        assert!(!state.metrolist_prefetch_cache.contains_key("AAAAAAAAAAA"));
+        assert!(state.metrolist_prefetch_cache.contains_key("EEEEEEEEEEE"));
+        // Re-storing an existing id replaces it without double-counting.
+        let before = state.metrolist_prefetch_bytes;
+        state.store_metrolist_prefetch("EEEEEEEEEEE".to_owned(), bytes.clone());
+        assert_eq!(state.metrolist_prefetch_bytes, before);
+        assert_eq!(state.metrolist_prefetch_order.len(), METROLIST_PREFETCH_ENTRIES);
+        assert_eq!(
+            state.metrolist_prefetch_order.back().map(String::as_str),
+            Some("EEEEEEEEEEE")
+        );
+        std::mem::forget(state);
+    }
+
+    #[test]
+    fn metrolist_prefetch_skips_other_sources_and_recent_duplicates() {
+        let mut state = listener_state_for_exclusion_tests();
+        let mut track = TrackInfo {
+            source_app: sid("spotify"),
+            title: "Song".into(),
+            artist: "Artist".into(),
+            ..TrackInfo::default()
+        };
+        state.start_metrolist_prefetch(&track);
+        assert!(state.metrolist_prefetch_in_flight.is_none());
+        assert!(state.metrolist_prefetch_pending.is_none());
+
+        // A completion remembered for this identity suppresses the
+        // artwork-gain re-emit's second prefetch.
+        let key = CoverKey::new(&sid("Metrolist"), "Song", "Artist");
+        state.metrolist_prefetch_done = Some((key.clone(), Instant::now()));
+        track.source_app = sid("Metrolist");
+        state.start_metrolist_prefetch(&track);
+        assert!(state.metrolist_prefetch_in_flight.is_none());
+        assert!(state.metrolist_prefetch_pending.is_none());
+
+        // The memo expires, so a later replay prefetches again.
+        state.metrolist_prefetch_done = Some((
+            key.clone(),
+            Instant::now() - METROLIST_PREFETCH_DONE_TTL - Duration::from_secs(1),
+        ));
+        assert!(!state.metrolist_prefetch_recently_done(&key));
+        std::mem::forget(state);
     }
 
     #[test]

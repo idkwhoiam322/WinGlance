@@ -14,6 +14,7 @@
 
 use crate::events::SourceIdentity;
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::env;
 use std::ffi::c_void;
 use std::fs::File;
@@ -129,12 +130,14 @@ impl CoverFailure {
 /// One completed lookup plus its phase timings, all measured on the fetch
 /// thread. `state` covers reading and matching the persisted files, `settle`
 /// is the part of `state` spent waiting for a stale snapshot to be replaced,
-/// and `http` covers the network fetch.
+/// and `http` covers the network fetch. `prefetched` records that the bytes
+/// came from the worker's one-entry-ahead cache instead of the network.
 pub(crate) struct CoverFetch {
     pub(crate) result: Result<CoverArt, CoverFailure>,
     pub(crate) state: Duration,
     pub(crate) settle: Duration,
     pub(crate) http: Duration,
+    pub(crate) prefetched: bool,
 }
 
 pub(crate) struct CoverOutcome {
@@ -142,6 +145,29 @@ pub(crate) struct CoverOutcome {
     pub(crate) result: Result<CoverArt, CoverFailure>,
     /// Set just before the thread is spawned, so the worker can log the whole
     /// trigger-to-apply latency, including thread start and drain wait.
+    pub(crate) started_at: Instant,
+    pub(crate) state: Duration,
+    pub(crate) settle: Duration,
+    pub(crate) http: Duration,
+    pub(crate) prefetched: bool,
+}
+
+/// One completed next-entry lookup. `song_id` keys the bytes in the worker's
+/// prefetch cache; it is `None` whenever the lookup failed.
+pub(crate) struct CoverPrefetch {
+    pub(crate) song_id: Option<String>,
+    pub(crate) result: Result<CoverArt, CoverFailure>,
+    pub(crate) state: Duration,
+    pub(crate) settle: Duration,
+    pub(crate) http: Duration,
+}
+
+/// A prefetch result carried back to the worker with the identity that asked
+/// for it, so a stale result cannot be mistaken for the current track's.
+pub(crate) struct CoverPrefetchOutcome {
+    pub(crate) query: CoverQuery,
+    pub(crate) song_id: Option<String>,
+    pub(crate) result: Result<CoverArt, CoverFailure>,
     pub(crate) started_at: Instant,
     pub(crate) state: Duration,
     pub(crate) settle: Duration,
@@ -175,15 +201,24 @@ fn state_changed(previous: Option<StateStamp>, current: Option<StateStamp>, atte
     !attempted || current.is_none() || previous != current
 }
 
-/// Resolves the queue entry and fetches its image. Runs on the short-lived
-/// fallback thread, never on the worker thread.
-pub(crate) fn fetch_cover(query: &CoverQuery) -> CoverFetch {
-    let state_started = Instant::now();
+/// A state-side resolver's result plus the phase timings the worker logs.
+struct Settled<T> {
+    result: Result<T, CoverFailure>,
+    state: Duration,
+    settle: Duration,
+}
+
+/// Runs a state-side resolver on a short-lived fetch thread. The first read
+/// always happens; later reads wait for the state file's stamp to change, and
+/// the wait is capped by the settle budget. Both the fallback lookup and the
+/// next-entry prefetch share this loop so their race behavior cannot drift.
+fn settle_resolve<T>(resolve: impl Fn(&Path) -> Result<T, CoverFailure>) -> Settled<T> {
+    let started = Instant::now();
     let mut settle = Duration::ZERO;
-    let request = (|| {
+    let result = (|| {
         let dir = state_dir().ok_or_else(|| CoverFailure::new("state-missing"))?;
         let state_path = dir.join(STATE_FILE);
-        let deadline = state_started + STATE_SETTLE_BUDGET;
+        let deadline = started + STATE_SETTLE_BUDGET;
         let mut last_stamp: Option<StateStamp> = None;
         let mut attempted = false;
         let mut last_failure: Option<CoverFailure> = None;
@@ -192,8 +227,8 @@ pub(crate) fn fetch_cover(query: &CoverQuery) -> CoverFetch {
             if state_changed(last_stamp, stamp, attempted) {
                 attempted = true;
                 last_stamp = stamp;
-                match resolve_cover_from_dir(&dir, query) {
-                    Ok(request) => return Ok(request),
+                match resolve(&dir) {
+                    Ok(value) => return Ok(value),
                     Err(failure) if state_failure_is_retryable(failure.reason) => {
                         // A sharing violation is about access, not content:
                         // force the next attempt even if the stamp is unchanged.
@@ -216,20 +251,48 @@ pub(crate) fn fetch_cover(query: &CoverQuery) -> CoverFetch {
             settle += step;
         }
     })();
-    let state = state_started.elapsed();
+    Settled {
+        result,
+        state: started.elapsed(),
+        settle,
+    }
+}
+
+/// Resolves the queue entry and fetches its image. Runs on the short-lived
+/// fallback thread, never on the worker thread. When the next-entry prefetch
+/// already downloaded this queue entry, its bytes are returned without a
+/// network request.
+pub(crate) fn fetch_cover(query: &CoverQuery, prefetched: &HashMap<String, Arc<[u8]>>) -> CoverFetch {
+    let settled = settle_resolve(|dir| resolve_cover_from_dir(dir, query));
+    let state = settled.state;
+    let settle = settled.settle;
     let http_started = Instant::now();
-    match request {
-        Ok(request) => {
-            let result = http_get(&request).map(|bytes| CoverArt {
+    match settled.result {
+        Ok(resolved) => {
+            if let Some(bytes) = prefetched_bytes(prefetched, resolved.song_id.as_deref()) {
+                return CoverFetch {
+                    result: Ok(CoverArt {
+                        bytes,
+                        via: resolved.request.via,
+                        host: resolved.request.host,
+                    }),
+                    state,
+                    settle,
+                    http: Duration::ZERO,
+                    prefetched: true,
+                };
+            }
+            let result = http_get(&resolved.request).map(|bytes| CoverArt {
                 bytes: Arc::from(bytes),
-                via: request.via,
-                host: request.host,
+                via: resolved.request.via,
+                host: resolved.request.host,
             });
             CoverFetch {
                 result,
                 state,
                 settle,
                 http: http_started.elapsed(),
+                prefetched: false,
             }
         }
         Err(failure) => CoverFetch {
@@ -237,8 +300,50 @@ pub(crate) fn fetch_cover(query: &CoverQuery) -> CoverFetch {
             state,
             settle,
             http: Duration::ZERO,
+            prefetched: false,
         },
     }
+}
+
+/// Resolves and fetches the cover for the queue entry after the one matched
+/// by `query`. Runs on its own short-lived thread so the current track's
+/// fallback never waits for it. A queue end or an ineligible next entry is a
+/// normal miss, not an error worth retrying.
+pub(crate) fn fetch_next_cover(query: &CoverQuery) -> CoverPrefetch {
+    let settled = settle_resolve(|dir| resolve_next_from_dir(dir, query));
+    let state = settled.state;
+    let settle = settled.settle;
+    match settled.result {
+        Ok((song_id, request)) => {
+            let http_started = Instant::now();
+            let result = http_get(&request).map(|bytes| CoverArt {
+                bytes: Arc::from(bytes),
+                via: request.via,
+                host: request.host,
+            });
+            CoverPrefetch {
+                song_id: Some(song_id),
+                result,
+                state,
+                settle,
+                http: http_started.elapsed(),
+            }
+        }
+        Err(failure) => CoverPrefetch {
+            song_id: None,
+            result: Err(failure),
+            state,
+            settle,
+            http: Duration::ZERO,
+        },
+    }
+}
+
+/// Cover bytes prefetched for this exact queue entry, when available. The
+/// lookup is by the queue's own song id, so a display-name difference between
+/// what Metrolist announced and what the queue stores cannot cause a miss.
+fn prefetched_bytes(prefetched: &HashMap<String, Arc<[u8]>>, song_id: Option<&str>) -> Option<Arc<[u8]>> {
+    prefetched.get(song_id?).cloned()
 }
 
 /// State-side failures that a settle wait can clear: Metrolist may not have
@@ -290,23 +395,54 @@ fn read_capped(path: &Path, cap: u64) -> Result<Option<Vec<u8>>, CoverFailure> {
     Ok(Some(bytes))
 }
 
-fn resolve_cover_from_dir(dir: &Path, query: &CoverQuery) -> Result<CoverRequest, CoverFailure> {
+/// A matched queue entry plus its cover URL. The song id lets the fallback
+/// reuse cover bytes that a prefetch already downloaded.
+#[derive(Debug)]
+struct ResolvedCover {
+    song_id: Option<String>,
+    request: CoverRequest,
+}
+
+fn load_state(dir: &Path) -> Result<(PersistedState, Option<PersistedPosition>), CoverFailure> {
     let state_bytes =
         read_capped(&dir.join(STATE_FILE), STATE_MAX_BYTES)?.ok_or_else(|| CoverFailure::new("state-missing"))?;
     let state: PersistedState = serde_json::from_slice(&state_bytes)
         .map_err(|error| CoverFailure::with_detail("state-malformed", error.to_string()))?;
-    let queue = state
-        .queue
-        .as_ref()
-        .ok_or_else(|| CoverFailure::new("state-malformed"))?;
     // The position checkpoint is an optimization only: a missing, malformed
     // or oversized file leaves the state's own current index usable.
     let position = read_capped(&dir.join(POSITION_FILE), POSITION_MAX_BYTES)
         .ok()
         .flatten()
         .and_then(|bytes| serde_json::from_slice::<PersistedPosition>(&bytes).ok());
+    Ok((state, position))
+}
+
+fn resolve_cover_from_dir(dir: &Path, query: &CoverQuery) -> Result<ResolvedCover, CoverFailure> {
+    let (state, position) = load_state(dir)?;
+    let queue = state
+        .queue
+        .as_ref()
+        .ok_or_else(|| CoverFailure::new("state-malformed"))?;
     let song = select_song(queue, state.revision.as_deref(), position.as_ref(), query)?;
-    cover_url_for(song)
+    Ok(ResolvedCover {
+        song_id: song.id.clone(),
+        request: cover_url_for(song)?,
+    })
+}
+
+fn resolve_next_from_dir(dir: &Path, query: &CoverQuery) -> Result<(String, CoverRequest), CoverFailure> {
+    let (state, position) = load_state(dir)?;
+    let queue = state
+        .queue
+        .as_ref()
+        .ok_or_else(|| CoverFailure::new("state-malformed"))?;
+    let next = next_song(queue, state.revision.as_deref(), position.as_ref(), query)?;
+    let song_id = next
+        .id
+        .as_deref()
+        .filter(|id| valid_video_id(id))
+        .ok_or_else(|| CoverFailure::new("no-next-id"))?;
+    Ok((song_id.to_owned(), cover_url_for(next)?))
 }
 
 fn select_song<'a>(
@@ -318,6 +454,58 @@ fn select_song<'a>(
     if queue.songs.is_empty() {
         return Err(CoverFailure::new("no-song"));
     }
+    for index in ordered_indices(queue, revision, position).into_iter().flatten() {
+        if let Some(song) = song_at(queue, index)
+            && song_matches(song, query)
+        {
+            return Ok(song);
+        }
+    }
+    unique_queue_match(queue, query)
+}
+
+/// The queue entry that follows the current one in displayed order. Used only
+/// for prefetch: when the matched entry has no reliable displayed position,
+/// the next entry is unknowable, so the lookup returns `no-next` instead of
+/// guessing.
+fn next_song<'a>(
+    queue: &'a PersistedQueue,
+    revision: Option<&str>,
+    position: Option<&PersistedPosition>,
+    query: &CoverQuery,
+) -> Result<&'a PersistedSong, CoverFailure> {
+    if queue.songs.is_empty() {
+        return Err(CoverFailure::new("no-song"));
+    }
+    for index in ordered_indices(queue, revision, position).into_iter().flatten() {
+        if let Some(song) = song_at(queue, index)
+            && song_matches(song, query)
+        {
+            return next_at(queue, index);
+        }
+    }
+    // A queue edit or a stale checkpoint can leave both indices wrong. The
+    // queue-wide match must then be unique; its displayed position decides
+    // which entry follows it.
+    let matched = unique_queue_match(queue, query)?;
+    let index = displayed_index(queue, matched).ok_or_else(|| CoverFailure::new("no-next"))?;
+    next_at(queue, index)
+}
+
+fn next_at(queue: &PersistedQueue, index: usize) -> Result<&PersistedSong, CoverFailure> {
+    song_at(queue, index.saturating_add(1)).ok_or_else(|| CoverFailure::new("no-next"))
+}
+
+/// Candidate displayed indices in preference order. The checkpoint index is
+/// preferred only when both files describe the same queue revision. A
+/// mismatched checkpoint is tried last, after the state's own index, because a
+/// queue edit can leave it pointing at the previous song; the identity match
+/// is the final authority.
+fn ordered_indices(
+    queue: &PersistedQueue,
+    revision: Option<&str>,
+    position: Option<&PersistedPosition>,
+) -> [Option<usize>; 3] {
     let position_index = position
         .and_then(|position| position.current_index)
         .and_then(|index| usize::try_from(index).ok());
@@ -325,24 +513,15 @@ fn select_song<'a>(
     let revision_matches = revision
         .zip(position.and_then(|position| position.revision.as_deref()))
         .is_some_and(|(state, checkpoint)| state == checkpoint);
-    // The checkpoint index is preferred only when both files describe the
-    // same queue revision. A mismatched checkpoint is tried last, after the
-    // state's own index, because a queue edit can leave it pointing at the
-    // previous song; the identity match below is the final authority.
-    let order = if revision_matches {
+    if revision_matches {
         [position_index, state_index, position_index]
     } else {
         [state_index, position_index, position_index]
-    };
-    for index in order.into_iter().flatten() {
-        if let Some(song) = song_at(queue, index)
-            && song_matches(song, query)
-        {
-            return Ok(song);
-        }
     }
-    // A queue edit or a stale checkpoint can leave both indices wrong. The
-    // queue-wide pass is safe only when the match is unique.
+}
+
+/// A queue-wide identity pass is safe only when the match is unique.
+fn unique_queue_match<'a>(queue: &'a PersistedQueue, query: &CoverQuery) -> Result<&'a PersistedSong, CoverFailure> {
     let mut matches: Vec<&PersistedSong> = Vec::new();
     for song in &queue.songs {
         if song_matches(song, query) && !matches.iter().any(|seen| same_song(seen, song)) {
@@ -354,6 +533,10 @@ fn select_song<'a>(
         1 => Ok(matches[0]),
         _ => Err(CoverFailure::new("ambiguous-match")),
     }
+}
+
+fn displayed_index(queue: &PersistedQueue, target: &PersistedSong) -> Option<usize> {
+    (0..queue.original_indices.len()).find(|index| song_at(queue, *index).is_some_and(|song| same_song(song, target)))
 }
 
 fn song_at(queue: &PersistedQueue, index: usize) -> Option<&PersistedSong> {
@@ -1138,9 +1321,121 @@ mod tests {
         // The checkpoint points at "Other"; its revision matches, so it is
         // tried first, fails the identity check, and the state index then
         // resolves "Shake It Off".
-        let request = resolve_cover_from_dir(&dir.0, &query("Shake It Off", "Taylor Swift", Some(218))).unwrap();
-        assert_eq!(request.host, "yt3.googleusercontent.com");
+        let resolved = resolve_cover_from_dir(&dir.0, &query("Shake It Off", "Taylor Swift", Some(218))).unwrap();
+        assert_eq!(resolved.song_id.as_deref(), Some("sWMk8dwljFU"));
+        assert_eq!(resolved.request.host, "yt3.googleusercontent.com");
+        assert_eq!(resolved.request.via, "thumbnail");
+    }
+
+    #[test]
+    fn next_song_follows_the_displayed_queue_order() {
+        let songs = vec![
+            song("AAAAAAAAAAA", "A", "Artist A", None, Some(100.0)),
+            song("BBBBBBBBBBB", "B", "Artist B", None, Some(100.0)),
+            song("CCCCCCCCCCC", "C", "Artist C", None, Some(100.0)),
+        ];
+        // Displayed order: C (index 0), A (index 1), B (index 2).
+        let queue = queue(songs, vec![0, 1, 2], vec![2, 0, 1], Some(1));
+        let next = next_song(&queue, None, None, &query("A", "Artist A", Some(100))).unwrap();
+        assert_eq!(next.id.as_deref(), Some("BBBBBBBBBBB"));
+        let end = next_song(&queue, None, None, &query("B", "Artist B", Some(100))).unwrap_err();
+        assert_eq!(end.reason, "no-next");
+    }
+
+    #[test]
+    fn next_song_recovers_through_a_unique_queue_wide_match() {
+        let songs = vec![
+            song("AAAAAAAAAAA", "A", "Artist A", None, Some(100.0)),
+            song("BBBBBBBBBBB", "B", "Artist B", None, Some(100.0)),
+            song("CCCCCCCCCCC", "C", "Artist C", None, Some(100.0)),
+        ];
+        // currentIndex still names A, but the matching track is B at
+        // displayed index 1, so the entry after it is C.
+        let queue = queue(songs, vec![0, 1, 2], vec![0, 1, 2], Some(0));
+        let next = next_song(&queue, None, None, &query("B", "Artist B", Some(100))).unwrap();
+        assert_eq!(next.id.as_deref(), Some("CCCCCCCCCCC"));
+    }
+
+    #[test]
+    fn resolve_next_reads_the_next_song_and_its_cover_url() {
+        let dir = TempDir::new("next");
+        let state = serde_json::json!({
+            "queue": {
+                "songs": [
+                    {
+                        "id": "sWMk8dwljFU",
+                        "title": "Shake It Off",
+                        "artists": [{"name": "Taylor Swift"}],
+                        "duration": 219,
+                        "thumbnail": "https://yt3.googleusercontent.com/GcrDhHXqrPm4BjS=w544-h544-l90-rj"
+                    },
+                    {
+                        "id": "othervideo1",
+                        "title": "Other",
+                        "artists": [{"name": "Other Artist"}],
+                        "duration": 100,
+                        "thumbnail": "https://i.ytimg.com/vi/othervideo1/maxresdefault.jpg"
+                    }
+                ],
+                "occurrences": [0, 1],
+                "originalIndices": [0, 1],
+                "currentIndex": 0
+            }
+        });
+        std::fs::write(dir.0.join(STATE_FILE), serde_json::to_vec(&state).unwrap()).unwrap();
+
+        let (song_id, request) =
+            resolve_next_from_dir(&dir.0, &query("Shake It Off", "Taylor Swift", Some(219))).unwrap();
+        assert_eq!(song_id, "othervideo1");
+        assert_eq!(request.host, "i.ytimg.com");
+        assert_eq!(request.path, "/vi/othervideo1/maxresdefault.jpg");
         assert_eq!(request.via, "thumbnail");
+
+        let end = resolve_next_from_dir(&dir.0, &query("Other", "Other Artist", Some(100))).unwrap_err();
+        assert_eq!(end.reason, "no-next");
+    }
+
+    #[test]
+    fn resolve_next_refuses_a_next_entry_without_a_valid_id() {
+        let dir = TempDir::new("next-id");
+        let state = serde_json::json!({
+            "queue": {
+                "songs": [
+                    {
+                        "id": "sWMk8dwljFU",
+                        "title": "Shake It Off",
+                        "artists": [{"name": "Taylor Swift"}],
+                        "duration": 219
+                    },
+                    {
+                        "id": "too-short",
+                        "title": "Broken",
+                        "artists": [{"name": "Other Artist"}],
+                        "duration": 100
+                    }
+                ],
+                "occurrences": [0, 1],
+                "originalIndices": [0, 1],
+                "currentIndex": 0
+            }
+        });
+        std::fs::write(dir.0.join(STATE_FILE), serde_json::to_vec(&state).unwrap()).unwrap();
+
+        let failure = resolve_next_from_dir(&dir.0, &query("Shake It Off", "Taylor Swift", Some(219))).unwrap_err();
+        assert_eq!(failure.reason, "no-next-id");
+    }
+
+    #[test]
+    fn prefetched_bytes_hit_only_the_matched_song_id() {
+        let mut prefetched = HashMap::new();
+        let bytes: Arc<[u8]> = Arc::from(&[1u8, 2, 3][..]);
+        prefetched.insert("BBBBBBBBBBB".to_owned(), bytes.clone());
+        assert_eq!(
+            prefetched_bytes(&prefetched, Some("BBBBBBBBBBB")).as_deref(),
+            Some(&bytes[..])
+        );
+        assert!(prefetched_bytes(&prefetched, Some("AAAAAAAAAAA")).is_none());
+        assert!(prefetched_bytes(&prefetched, None).is_none());
     }
 
     #[test]
