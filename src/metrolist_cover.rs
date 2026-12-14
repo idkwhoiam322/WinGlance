@@ -130,13 +130,16 @@ impl CoverFailure {
 /// One completed lookup plus its phase timings, all measured on the fetch
 /// thread. `state` covers reading and matching the persisted files, `settle`
 /// is the part of `state` spent waiting for a stale snapshot to be replaced,
-/// and `http` covers the network fetch. `prefetched` records that the bytes
-/// came from the worker's one-entry-ahead cache instead of the network.
+/// `http` covers the network fetch, and `open` is the session-setup part of
+/// `http` (including automatic proxy resolution). `prefetched` records that
+/// the bytes came from the worker's one-entry-ahead cache instead of the
+/// network.
 pub(crate) struct CoverFetch {
     pub(crate) result: Result<CoverArt, CoverFailure>,
     pub(crate) state: Duration,
     pub(crate) settle: Duration,
     pub(crate) http: Duration,
+    pub(crate) open: Duration,
     pub(crate) prefetched: bool,
 }
 
@@ -149,6 +152,7 @@ pub(crate) struct CoverOutcome {
     pub(crate) state: Duration,
     pub(crate) settle: Duration,
     pub(crate) http: Duration,
+    pub(crate) open: Duration,
     pub(crate) prefetched: bool,
 }
 
@@ -160,6 +164,7 @@ pub(crate) struct CoverPrefetch {
     pub(crate) state: Duration,
     pub(crate) settle: Duration,
     pub(crate) http: Duration,
+    pub(crate) open: Duration,
 }
 
 /// A prefetch result carried back to the worker with the identity that asked
@@ -172,6 +177,7 @@ pub(crate) struct CoverPrefetchOutcome {
     pub(crate) state: Duration,
     pub(crate) settle: Duration,
     pub(crate) http: Duration,
+    pub(crate) open: Duration,
 }
 
 /// A cheap identity for the persisted playback state: the last modification
@@ -279,19 +285,27 @@ pub(crate) fn fetch_cover(query: &CoverQuery, prefetched: &HashMap<String, Arc<[
                     state,
                     settle,
                     http: Duration::ZERO,
+                    open: Duration::ZERO,
                     prefetched: true,
                 };
             }
-            let result = http_get(&resolved.request).map(|bytes| CoverArt {
-                bytes: Arc::from(bytes),
-                via: resolved.request.via,
-                host: resolved.request.host,
-            });
+            let (result, open) = match http_get(&resolved.request) {
+                Ok(body) => (
+                    Ok(CoverArt {
+                        bytes: Arc::from(body.bytes),
+                        via: resolved.request.via,
+                        host: resolved.request.host,
+                    }),
+                    body.open,
+                ),
+                Err(failure) => (Err(failure), Duration::ZERO),
+            };
             CoverFetch {
                 result,
                 state,
                 settle,
                 http: http_started.elapsed(),
+                open,
                 prefetched: false,
             }
         }
@@ -300,6 +314,7 @@ pub(crate) fn fetch_cover(query: &CoverQuery, prefetched: &HashMap<String, Arc<[
             state,
             settle,
             http: Duration::ZERO,
+            open: Duration::ZERO,
             prefetched: false,
         },
     }
@@ -316,17 +331,24 @@ pub(crate) fn fetch_next_cover(query: &CoverQuery) -> CoverPrefetch {
     match settled.result {
         Ok((song_id, request)) => {
             let http_started = Instant::now();
-            let result = http_get(&request).map(|bytes| CoverArt {
-                bytes: Arc::from(bytes),
-                via: request.via,
-                host: request.host,
-            });
+            let (result, open) = match http_get(&request) {
+                Ok(body) => (
+                    Ok(CoverArt {
+                        bytes: Arc::from(body.bytes),
+                        via: request.via,
+                        host: request.host,
+                    }),
+                    body.open,
+                ),
+                Err(failure) => (Err(failure), Duration::ZERO),
+            };
             CoverPrefetch {
                 song_id: Some(song_id),
                 result,
                 state,
                 settle,
                 http: http_started.elapsed(),
+                open,
             }
         }
         Err(failure) => CoverPrefetch {
@@ -335,6 +357,7 @@ pub(crate) fn fetch_next_cover(query: &CoverQuery) -> CoverPrefetch {
             state,
             settle,
             http: Duration::ZERO,
+            open: Duration::ZERO,
         },
     }
 }
@@ -745,13 +768,22 @@ impl Drop for WinHttpHandle {
     }
 }
 
-fn http_get(request: &CoverRequest) -> Result<Vec<u8>, CoverFailure> {
+struct HttpBody {
+    bytes: Vec<u8>,
+    /// Time spent opening the WinHTTP session, which includes automatic proxy
+    /// resolution. The worker logs this to decide whether a long-lived session
+    /// would save enough per fetch to justify its proxy-staleness risk.
+    open: Duration,
+}
+
+fn http_get(request: &CoverRequest) -> Result<HttpBody, CoverFailure> {
     let agent = wide(USER_AGENT);
     let host = wide(request.host);
     let path = wide(&request.path);
     let verb = wide("GET");
     let redirect = WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_le_bytes();
 
+    let open_started = Instant::now();
     let session = unsafe {
         WinHttpOpen(
             PCWSTR(agent.as_ptr()),
@@ -761,6 +793,7 @@ fn http_get(request: &CoverRequest) -> Result<Vec<u8>, CoverFailure> {
             0,
         )
     };
+    let open = open_started.elapsed();
     if session.is_null() {
         return Err(CoverFailure::new("http-open"));
     }
@@ -833,7 +866,7 @@ fn http_get(request: &CoverRequest) -> Result<Vec<u8>, CoverFailure> {
 
     let body = unsafe { read_body(request_handle.0)? };
     validate_image(&body, content_type.as_deref())?;
-    Ok(body)
+    Ok(HttpBody { bytes: body, open })
 }
 
 unsafe fn query_status(request: *mut c_void) -> Result<u32, CoverFailure> {

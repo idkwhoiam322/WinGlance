@@ -1736,6 +1736,7 @@ impl ListenerState {
                     state: fetch.state,
                     settle: fetch.settle,
                     http: fetch.http,
+                    open: fetch.open,
                     prefetched: fetch.prefetched,
                 });
                 // Wake the worker so the result is drained before the next
@@ -1772,11 +1773,13 @@ impl ListenerState {
             self.metrolist_cover_in_flight.remove(&key);
             // `total` spans spawn through this drain; `state` includes the
             // settle wait for a stale Metrolist snapshot; `http` is the
-            // network fetch. All three answer "where did the time go?".
+            // network fetch, and `open` is its session-setup share. All four
+            // answer "where did the time go?".
             let total_ms = outcome.started_at.elapsed().as_millis();
             let state_ms = outcome.state.as_millis();
             let settle_ms = outcome.settle.as_millis();
             let http_ms = outcome.http.as_millis();
+            let open_ms = outcome.open.as_millis();
             let prefetched = outcome.prefetched;
             match outcome.result {
                 Ok(art) => {
@@ -1793,12 +1796,12 @@ impl ListenerState {
                             "track-changed"
                         };
                         debug!(
-                            "metrolist cover fallback skipped | reason={reason} | state=cached | via={via} | host={host} | bytes={bytes} | prefetch={prefetched} | total_ms={total_ms} | state_ms={state_ms} | settle_ms={settle_ms} | http_ms={http_ms} | title={:?} | artist={:?}",
+                            "metrolist cover fallback skipped | reason={reason} | state=cached | via={via} | host={host} | bytes={bytes} | prefetch={prefetched} | total_ms={total_ms} | state_ms={state_ms} | settle_ms={settle_ms} | http_ms={http_ms} | open_ms={open_ms} | title={:?} | artist={:?}",
                             key.title, key.artist
                         );
                     } else {
                         debug!(
-                            "metrolist cover fallback applied | state=refresh | via={via} | host={host} | bytes={bytes} | prefetch={prefetched} | total_ms={total_ms} | state_ms={state_ms} | settle_ms={settle_ms} | http_ms={http_ms} | title={:?} | artist={:?}",
+                            "metrolist cover fallback applied | state=refresh | via={via} | host={host} | bytes={bytes} | prefetch={prefetched} | total_ms={total_ms} | state_ms={state_ms} | settle_ms={settle_ms} | http_ms={http_ms} | open_ms={open_ms} | title={:?} | artist={:?}",
                             key.title, key.artist
                         );
                         for session in targets {
@@ -1812,11 +1815,11 @@ impl ListenerState {
                     self.record_metrolist_cover_failure(key.clone(), failure.reason);
                     match failure.detail {
                         Some(detail) => debug!(
-                            "metrolist cover fallback failed | reason={} | detail={} | total_ms={total_ms} | state_ms={state_ms} | settle_ms={settle_ms} | http_ms={http_ms} | title={:?} | artist={:?}",
+                            "metrolist cover fallback failed | reason={} | detail={} | total_ms={total_ms} | state_ms={state_ms} | settle_ms={settle_ms} | http_ms={http_ms} | open_ms={open_ms} | title={:?} | artist={:?}",
                             failure.reason, detail, key.title, key.artist
                         ),
                         None => debug!(
-                            "metrolist cover fallback failed | reason={} | total_ms={total_ms} | state_ms={state_ms} | settle_ms={settle_ms} | http_ms={http_ms} | title={:?} | artist={:?}",
+                            "metrolist cover fallback failed | reason={} | total_ms={total_ms} | state_ms={state_ms} | settle_ms={settle_ms} | http_ms={http_ms} | open_ms={open_ms} | title={:?} | artist={:?}",
                             failure.reason, key.title, key.artist
                         ),
                     }
@@ -1878,6 +1881,7 @@ impl ListenerState {
                     state: fetch.state,
                     settle: fetch.settle,
                     http: fetch.http,
+                    open: fetch.open,
                 });
                 // Wake the worker so the bytes are stored before the next
                 // track change can ask for them.
@@ -1916,6 +1920,7 @@ impl ListenerState {
             let state_ms = outcome.state.as_millis();
             let settle_ms = outcome.settle.as_millis();
             let http_ms = outcome.http.as_millis();
+            let open_ms = outcome.open.as_millis();
             match outcome.result {
                 Ok(art) => {
                     let Some(song_id) = outcome.song_id else {
@@ -1931,16 +1936,16 @@ impl ListenerState {
                     self.store_metrolist_prefetch(song_id.clone(), art.bytes);
                     self.metrolist_prefetch_done = Some((outcome.query.key, Instant::now()));
                     debug!(
-                        "metrolist cover prefetch cached | song_id={song_id:?} | via={via} | host={host} | bytes={bytes} | total_ms={total_ms} | state_ms={state_ms} | settle_ms={settle_ms} | http_ms={http_ms}"
+                        "metrolist cover prefetch cached | song_id={song_id:?} | via={via} | host={host} | bytes={bytes} | total_ms={total_ms} | state_ms={state_ms} | settle_ms={settle_ms} | http_ms={http_ms} | open_ms={open_ms}"
                     );
                 }
                 Err(failure) => match failure.detail {
                     Some(detail) => debug!(
-                        "metrolist cover prefetch failed | reason={} | detail={} | total_ms={total_ms} | state_ms={state_ms} | settle_ms={settle_ms} | http_ms={http_ms} | title={:?} | artist={:?}",
+                        "metrolist cover prefetch failed | reason={} | detail={} | total_ms={total_ms} | state_ms={state_ms} | settle_ms={settle_ms} | http_ms={http_ms} | open_ms={open_ms} | title={:?} | artist={:?}",
                         failure.reason, detail, outcome.query.key.title, outcome.query.key.artist
                     ),
                     None => debug!(
-                        "metrolist cover prefetch failed | reason={} | total_ms={total_ms} | state_ms={state_ms} | settle_ms={settle_ms} | http_ms={http_ms} | title={:?} | artist={:?}",
+                        "metrolist cover prefetch failed | reason={} | total_ms={total_ms} | state_ms={state_ms} | settle_ms={settle_ms} | http_ms={http_ms} | open_ms={open_ms} | title={:?} | artist={:?}",
                         failure.reason, outcome.query.key.title, outcome.query.key.artist
                     ),
                 },
