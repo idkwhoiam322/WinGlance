@@ -1784,6 +1784,11 @@ impl OverlayState {
         self.progress_track_key = None;
         self.content_rev += 1;
         self.content = Some(self.idle_event());
+        // The idle card is not a shown source. Clearing here is what lets the
+        // worker drop its palette carry: the first track after idle must
+        // start from the configured accent, not inherit the previous song's
+        // colours.
+        self.publish_now_showing();
         self.content_palette = None;
         self.palette = None;
         self.artwork_palette = None;
@@ -1884,10 +1889,17 @@ impl OverlayState {
             // An unchanged cover can still arrive with the worker's palette
             // after the decode (or a state pill can reuse a cached track's
             // artwork); keep the cached colors attached instead of dropping
-            // them or re-deriving the histogram.
-            if let Some(worker) = self.content_palette {
-                self.artwork_palette = Some(worker);
-            }
+            // them or re-deriving the histogram. When the art itself is
+            // `None`, however, a new content event with no palette (a
+            // source-name-only state pill) must clear the previous target
+            // instead of inheriting another track's colours.
+            self.artwork_palette = match self.content_palette {
+                Some(worker) => Some(worker),
+                None if self.decoded_art.is_some() => self
+                    .artwork_palette
+                    .or_else(|| self.decoded_art.as_deref().and_then(crate::palette::palette_from_rgba)),
+                None => None,
+            };
             self.set_palette_target(self.artwork_palette);
             return;
         }
@@ -1898,6 +1910,21 @@ impl OverlayState {
             .content_palette
             .or_else(|| self.decoded_art.as_deref().and_then(crate::palette::palette_from_rgba));
         self.set_palette_target(self.artwork_palette);
+    }
+
+    /// The palette the current content carries: a track pill's own palette,
+    /// or the cached track's for a state pill, so a pause/stop keeps the
+    /// cover colour instead of falling back to the configured accent. `None`
+    /// for content with no palette (idle, rejected, gone) and for a state
+    /// pill whose source has no cached track (the source-name layout).
+    fn palette_for_shown_content(&self) -> Option<Palette> {
+        match self.content.as_ref() {
+            Some(MediaEvent::TrackChanged(track)) => track.palette,
+            Some(MediaEvent::PlaybackStateChanged(_, source)) => {
+                self.track_cache.get(source).and_then(|track| track.palette)
+            }
+            _ => None,
+        }
     }
 
     /// Resolves the artwork the given content displays and updates the
@@ -3265,10 +3292,7 @@ impl OverlayState {
         self.content_rev += 1;
         self.content = Some(event);
         self.publish_now_showing();
-        self.content_palette = match &self.content {
-            Some(MediaEvent::TrackChanged(track)) => track.palette,
-            _ => None,
-        };
+        self.content_palette = self.palette_for_shown_content();
         // Resolve the new artwork before the frame is composed so a palette
         // change starts its own fade and the glass tint, chrome key and pixel
         // pass all read the same palette frame.
@@ -3443,10 +3467,7 @@ impl OverlayState {
         self.content_rev += 1;
         self.content = Some(event);
         self.publish_now_showing();
-        self.content_palette = match &self.content {
-            Some(MediaEvent::TrackChanged(track)) => track.palette,
-            _ => None,
-        };
+        self.content_palette = self.palette_for_shown_content();
         // Resolve the artwork before the phase/timer decision so a palette
         // change starts fading right away (the entrance geometry masks the
         // content cut, but the colors still settle smoothly).
@@ -5056,10 +5077,7 @@ impl OverlayState {
         }
         self.content_rev += 1;
         self.content = Some(content);
-        self.content_palette = match &self.content {
-            Some(MediaEvent::TrackChanged(track)) => track.palette,
-            _ => None,
-        };
+        self.content_palette = self.palette_for_shown_content();
         self.resolve_artwork_for_content();
         self.resolve_pill_text();
         self.reset_scroll();
@@ -6527,6 +6545,64 @@ mod tests {
             matches!(state.phase, Phase::Expanding(_)),
             "the toggle must rescue the collapsing pill by resuming the entrance, not snapping to shown"
         );
+    }
+
+    #[test]
+    fn passive_idle_card_clears_the_now_showing_cell() {
+        // The worker's palette carry reads this cell to decide whether the
+        // next palette-less track may inherit the last shown colours. The
+        // idle card is not a shown source, so it must publish `None`.
+        let mut config = Config::default();
+        config.overlay.layout = LayoutMode::PersistentCompact;
+        let mut state = OverlayState::new(config, EventQueue::default());
+        let cell: Arc<Mutex<Option<SourceIdentity>>> = Arc::new(Mutex::new(Some(SourceIdentity::for_test("spotify"))));
+        state.now_showing = Some(cell.clone());
+
+        state.show_idle();
+
+        assert_eq!(
+            *cell.lock().unwrap(),
+            None,
+            "the idle card must clear the shown-source cell"
+        );
+    }
+
+    #[test]
+    fn state_pill_keeps_the_cached_tracks_palette() {
+        // A pause/stop pill reuses the cached track's artwork. It must also
+        // reuse that track's palette, otherwise an artless track (whose
+        // palette is the worker's last-shown carry) would reset to the
+        // configured accent on every state change.
+        let mut state = OverlayState::new(Config::default(), EventQueue::default());
+        let palette = Palette {
+            primary: [0x11, 0x22, 0x33, 0xFF],
+            secondary: [0x44, 0x55, 0x66, 0xFF],
+        };
+        let mut track = track_for("spotify", "Song", "Artist");
+        track.palette = Some(palette);
+        state.cache_track(&track);
+
+        state.show_with_duration(
+            MediaEvent::PlaybackStateChanged(PlaybackState::Paused, "spotify".into()),
+            false,
+            3000,
+        );
+        assert_eq!(state.content_palette, Some(palette));
+        assert_eq!(
+            state.palette,
+            Some(palette),
+            "a state pill must render in the cached track's palette"
+        );
+
+        // A source with no cached track keeps the source-name layout and the
+        // configured accent.
+        state.show_with_duration(
+            MediaEvent::PlaybackStateChanged(PlaybackState::Playing, "Brave".into()),
+            false,
+            3000,
+        );
+        assert_eq!(state.content_palette, None);
+        assert_eq!(state.palette, None);
     }
 
     #[test]

@@ -1297,6 +1297,12 @@ struct MainWindowState {
     /// The decoded artwork the current accent was derived from. The palette
     /// is recomputed only when this `Arc` changes.
     accent_art_source: Option<Arc<[u8]>>,
+    /// The effective worker palette the current accent was derived from.
+    /// Tracked separately from `accent_art_source`: an artless track can
+    /// change palette (the worker's last-shown carry, then its idle reset)
+    /// while the decoded-art `Arc` stays `None`, and that change must rebuild
+    /// the accent.
+    accent_palette_source: Option<crate::palette::Palette>,
     active_pane: Pane,
     /// Hovered settings row (row index, sub-control) for highlight.
     settings_hover: Option<(usize, SettingSub)>,
@@ -1641,6 +1647,7 @@ impl MainWindowState {
             accent_color: [0, 0, 0, 255],
             accent_secondary: [0, 0, 0, 255],
             accent_art_source: None,
+            accent_palette_source: None,
             active_pane: Pane::Activity,
             settings_hover: None,
             settings_scroll_y: 0,
@@ -2289,22 +2296,24 @@ impl MainWindowState {
     }
 
     /// Re-derives the accent from the current song's artwork after an event
-    /// batch. The palette is recomputed only when the decoded-art `Arc`
-    /// changed (a metadata refresh re-reporting the same cover must not
-    /// recompute); the brushes are rebuilt and the window repainted only
-    /// when the accent actually changed.
+    /// batch. The palette is recomputed only when the decoded-art `Arc` or
+    /// the effective worker palette changed (a metadata refresh re-reporting
+    /// the same cover must not recompute, but an artless track can change
+    /// palette while the art stays `None`); the brushes are rebuilt and the
+    /// window repainted only when the accent actually changed.
     fn update_accent(&mut self) {
         let art = self.current.as_ref().and_then(|c| c.track.decoded_art.clone());
-        let unchanged = match (&self.accent_art_source, &art) {
+        let art_palette = self.current.as_ref().and_then(|c| c.track.palette);
+        let art_unchanged = match (&self.accent_art_source, &art) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             (None, None) => true,
             _ => false,
         };
-        if unchanged {
+        if art_unchanged && self.accent_palette_source == art_palette {
             return;
         }
         self.accent_art_source = art.clone();
-        let art_palette = self.current.as_ref().and_then(|c| c.track.palette);
+        self.accent_palette_source = art_palette;
         let (primary, secondary) = accent_from_art(art.as_deref(), art_palette, self.cfg().appearance.accent_color);
         if primary != self.accent_color || secondary != self.accent_secondary {
             self.accent_color = primary;
@@ -10009,6 +10018,54 @@ mod tests {
                 explicit.secondary,
             )
         );
+    }
+
+    #[test]
+    fn update_accent_follows_a_palette_only_change() {
+        let mut state = MainWindowState::new(
+            Arc::new(RwLock::new(Config::default())),
+            EventQueue::default(),
+            HWND::default(),
+            HINSTANCE::default(),
+            {
+                let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+                tx
+            },
+            Arc::new(Mutex::new(ControlMailbox::default())),
+        );
+        let fallback = state.cfg().appearance.accent_color;
+        let first = crate::palette::Palette {
+            primary: [0x12, 0x34, 0x56, 0xFF],
+            secondary: [0x65, 0x43, 0x21, 0xFF],
+        };
+        let second = crate::palette::Palette {
+            primary: [0xAA, 0x11, 0x22, 0xFF],
+            secondary: [0x33, 0xBB, 0x44, 0xFF],
+        };
+        let mut current = activity("Song", "Artist", PlaybackState::Playing);
+        current.track.palette = Some(first);
+        state.current = Some(current);
+        state.update_accent();
+        assert_eq!(
+            (state.accent_color, state.accent_secondary),
+            accent_from_art(None, Some(first), fallback),
+            "the carried palette must colour the settings chrome"
+        );
+
+        // Art stays None while the effective palette changes: the gate must
+        // not treat unchanged artwork as an unchanged accent.
+        state.current.as_mut().unwrap().track.palette = Some(second);
+        state.update_accent();
+        assert_eq!(
+            (state.accent_color, state.accent_secondary),
+            accent_from_art(None, Some(second), fallback)
+        );
+
+        // The idle reset arrives as the same art=None with no palette: the
+        // chrome must return to the configured accent.
+        state.current.as_mut().unwrap().track.palette = None;
+        state.update_accent();
+        assert_eq!((state.accent_color, state.accent_secondary), (fallback, fallback));
     }
 
     #[test]

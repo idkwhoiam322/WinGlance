@@ -581,6 +581,16 @@ struct ListenerState {
     /// in `sync_subscriptions`.
     palette_per_identity: HashMap<PaletteCacheKey, Palette>,
     palette_cache_order: VecDeque<PaletteCacheKey>,
+    /// Last non-default palette attached to an emitted track. A track that
+    /// yields no palette of its own inherits this one, so the pill and the
+    /// Settings accent keep the last shown colours instead of resetting to
+    /// the configured accent on every artless track. Cleared while the
+    /// overlay reports no shown source (its persistent idle card), so the
+    /// first track after idle starts from the configured accent. A carry
+    /// never enters `palette_per_identity`: a track that later supplies
+    /// artwork still derives and caches its own palette. Not persisted, so a
+    /// cold start begins at the configured accent.
+    last_palette: Option<Palette>,
     /// Metrolist cover fallback bytes keyed by the exact SMTC identity that
     /// lacked a thumbnail. Injected back by `hydrate_refresh_track` when
     /// Metrolist recreates its session for the same song; bounded by entry
@@ -1070,6 +1080,7 @@ impl ListenerState {
             last_emit_at: HashMap::new(),
             palette_per_identity: HashMap::new(),
             palette_cache_order: VecDeque::new(),
+            last_palette: None,
             metrolist_cover_cache: HashMap::new(),
             metrolist_cover_cache_order: VecDeque::new(),
             metrolist_cover_cache_bytes: 0,
@@ -1111,6 +1122,11 @@ impl ListenerState {
             // push whose wake-up hint was dropped by a saturated queue still
             // lands within one loop iteration (the loop wakes at least every
             // `SESSION_CHECK_INTERVAL`).
+            // The overlay publishes `None` while its persistent idle card is
+            // up. Drop the carried palette before this turn's emits so the
+            // first track after idle starts from the configured accent even
+            // when a state pill republishes a source before that track.
+            self.clear_palette_carry_when_idle();
             self.drain_control()?;
             self.drain_metrolist_cover();
             // Only the current worker generation may keep the heartbeat
@@ -1416,7 +1432,7 @@ impl ListenerState {
         }
         let mut emitted = with_decoded_art(merged.clone(), crate::events::ARTWORK_DECODE as usize);
         emitted.art_generation = next_art_generation(self, &merged.source_app, emitted.decoded_art.as_deref());
-        emitted.palette = self.palette_for_identity(&merged, emitted.decoded_art.as_deref());
+        emitted.palette = self.palette_for_emit(&merged, emitted.decoded_art.as_deref());
         // `read_track_info` carried the live playback snapshot above onto the
         // track, so the pill does not infer a state from a lagging cache.
         let label = track_label(&emitted);
@@ -2138,7 +2154,7 @@ impl ListenerState {
             info!("track changed | {label}");
             let mut emitted = with_decoded_art(plan.merged.clone(), crate::events::ARTWORK_DECODE as usize);
             emitted.art_generation = next_art_generation(self, &plan.merged.source_app, emitted.decoded_art.as_deref());
-            emitted.palette = self.palette_for_identity(&plan.merged, emitted.decoded_art.as_deref());
+            emitted.palette = self.palette_for_emit(&plan.merged, emitted.decoded_art.as_deref());
             events.push(MediaEvent::TrackChanged(emitted));
             self.store_last_emitted_track(plan.merged.source_app.clone(), plan.merged.clone());
             self.last_emit_at.insert(plan.merged.source_app.clone(), Instant::now());
@@ -2759,6 +2775,39 @@ impl ListenerState {
         )
     }
 
+    /// Drops the last-shown palette carry once the overlay reports no source
+    /// on screen. A dismiss or auto-hide keeps the shared cell populated, so
+    /// the carry survives those; only the persistent idle card (and cold
+    /// start) clears the boundary.
+    fn clear_palette_carry_when_idle(&mut self) {
+        if self.last_palette.is_some() && self.shown_source().is_none() {
+            self.last_palette = None;
+            debug!("palette carry cleared | reason=no shown source");
+        }
+    }
+
+    /// Palette attached to an emitting track. A palette derived from the
+    /// worker cache or the decoded artwork becomes the new carry; a track
+    /// with none inherits the carry while the overlay still shows a source.
+    /// After the idle boundary the carry stays empty, so the track falls back
+    /// to the configured accent.
+    fn palette_for_emit(&mut self, merged: &TrackInfo, decoded_art: Option<&[u8]>) -> Option<Palette> {
+        if let Some(palette) = self.palette_for_identity(merged, decoded_art) {
+            self.last_palette = Some(palette);
+            return Some(palette);
+        }
+        if self.shown_source().is_some()
+            && let Some(palette) = self.last_palette
+        {
+            debug!("palette carried from last shown track | {}", track_label(merged));
+            return Some(palette);
+        }
+        // Reaching an emit with no shown source means the idle card (or a
+        // cold start) owns the boundary: the carry must not outlive it.
+        self.last_palette = None;
+        None
+    }
+
     /// Re-reads a session's artwork on the poll path (read_artwork=true), then
     /// re-runs the full refresh so a newly-arrived thumbnail surfaces a
     /// TrackChanged / artwork-gain event in place. The retry counter is bumped
@@ -2878,7 +2927,7 @@ impl ListenerState {
             self.last_emit_at.insert(merged.source_app.clone(), Instant::now());
             let mut emitted = with_decoded_art(merged.clone(), crate::events::ARTWORK_DECODE as usize);
             emitted.art_generation = next_art_generation(self, &merged.source_app, emitted.decoded_art.as_deref());
-            emitted.palette = self.palette_for_identity(&merged, emitted.decoded_art.as_deref());
+            emitted.palette = self.palette_for_emit(&merged, emitted.decoded_art.as_deref());
             self.emit(MediaEvent::TrackChanged(emitted));
             if let Some(state) = self.states.get_mut(&key) {
                 state.deferred_at = None;
@@ -6676,6 +6725,60 @@ mod tests {
         // No real cover yet (art still absent from the stream): nothing to
         // surface, so the retry does not emit a second pill.
         assert!(!retry_should_emit(&artless, Some(&last)));
+    }
+
+    #[test]
+    fn palette_carry_inherits_until_the_overlay_reports_idle() {
+        let mut state = listener_state_for_exclusion_tests();
+        let cover: Vec<u8> = vec![255u8; 16 * 16 * 4];
+        let artless = TrackInfo {
+            source_app: sid("spotify"),
+            title: "Artless".into(),
+            artist: "Artist".into(),
+            ..TrackInfo::default()
+        };
+        // Cold start: no shown source and no carry, so an artless track keeps
+        // the configured accent.
+        assert_eq!(state.palette_for_emit(&artless, None), None);
+
+        let first = TrackInfo {
+            title: "First".into(),
+            ..artless.clone()
+        };
+        let palette = state
+            .palette_for_emit(&first, Some(&cover))
+            .expect("a valid cover must yield a palette");
+
+        // The overlay painted the palette track; the next artless track
+        // inherits its colours even though it has neither artwork nor a
+        // palette of its own.
+        *state.now_showing.lock().unwrap() = Some(first.source_app.clone());
+        assert_eq!(state.palette_for_emit(&artless, None), Some(palette));
+
+        // A carry is not an identity-cache entry: the same artless identity
+        // still resolves to no palette on its own.
+        assert_eq!(state.palette_for_identity(&artless, None), None);
+
+        // While a source is still shown, the boundary check keeps the carry.
+        state.clear_palette_carry_when_idle();
+        assert_eq!(state.last_palette, Some(palette));
+
+        // The persistent idle card publishes no shown source: the carry
+        // clears and the next artless track defaults. This also covers a
+        // state pill republishing a source before the track arrives.
+        *state.now_showing.lock().unwrap() = None;
+        state.clear_palette_carry_when_idle();
+        assert_eq!(state.last_palette, None);
+        assert_eq!(state.palette_for_emit(&artless, None), None);
+
+        // A later track with real artwork becomes the new carry.
+        let next = TrackInfo {
+            title: "Next".into(),
+            ..artless
+        };
+        assert_eq!(state.palette_for_emit(&next, Some(&cover)), Some(palette));
+        assert_eq!(state.last_palette, Some(palette));
+        std::mem::forget(state);
     }
 
     #[test]
