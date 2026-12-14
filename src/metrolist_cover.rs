@@ -597,9 +597,11 @@ fn artist_matches(song: &PersistedSong, smtc_artist: &str) -> bool {
         return true;
     }
     let target = normalize_artist(smtc_artist);
-    let comma = names.join(", ");
-    let ampersand = names.join(" & ");
-    target == comma || target == ampersand || names.contains(&target)
+    // SMTC joins multiple artists with ", " or " & "; normalization turns any
+    // such separator into a token break, so the joined form must be normalized
+    // before the comparison instead of keeping its punctuation.
+    let joined = normalize_artist(&names.join(", "));
+    target == joined || names.contains(&target)
 }
 
 fn duration_matches(song: &PersistedSong, smtc_duration: Option<u64>) -> bool {
@@ -1129,6 +1131,45 @@ mod tests {
         let queue = queue(songs, vec![0], vec![0], Some(0));
         let failure = select_song(&queue, None, None, &query("Song", "Artist", Some(150))).unwrap_err();
         assert_eq!(failure.reason, "no-match");
+    }
+
+    #[test]
+    fn multi_artist_smtc_strings_match_after_normalization() {
+        // Live shape: the queue stores one artist object per name, while SMTC
+        // joins them with ", ". Normalization strips the separator, so the
+        // joined form must be compared after the same normalization.
+        let mut entry = song("230sI_WxO7Y", "Try Everything", "Shakira", None, Some(197.0));
+        entry.artists.push(PersistedArtist {
+            name: Some("Disney".to_owned()),
+        });
+        let queue = queue(
+            vec![
+                entry,
+                song(
+                    "Iz6cSqRL98M",
+                    "Stay (If You Wanna Dance)",
+                    "Myles Smith",
+                    None,
+                    Some(186.0),
+                ),
+            ],
+            vec![0, 1],
+            vec![0, 1],
+            Some(0),
+        );
+        let matched = select_song(
+            &queue,
+            None,
+            None,
+            &query("Try Everything", "Shakira, Disney", Some(196)),
+        )
+        .unwrap();
+        assert_eq!(matched.id.as_deref(), Some("230sI_WxO7Y"));
+        let ampersand = query("Try Everything", "Shakira & Disney", Some(196));
+        assert_eq!(
+            next_song(&queue, None, None, &ampersand).unwrap().id.as_deref(),
+            Some("Iz6cSqRL98M")
+        );
     }
 
     #[test]
