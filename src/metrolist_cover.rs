@@ -20,7 +20,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use windows::Win32::Networking::WinHttp::{
     INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
     WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_CONTENT_TYPE,
@@ -48,9 +48,12 @@ const POSITION_MAX_BYTES: u64 = 64 * 1024;
 /// the previous queue. The fetch thread re-reads the state for up to this long
 /// (every read is capped and the thread stays short-lived) before reporting a
 /// state-side failure, so the common race resolves in one lookup instead of a
-/// worker retry.
+/// worker retry. The step is short because the state file is small and the
+/// first read almost always lands before the write; the metadata gate in
+/// `fetch_cover` skips the re-parse when the file has not changed, so a fast
+/// poll stays cheap even at the read cap.
 const STATE_SETTLE_BUDGET: Duration = Duration::from_millis(1200);
-const STATE_SETTLE_STEP: Duration = Duration::from_millis(100);
+const STATE_SETTLE_STEP: Duration = Duration::from_millis(20);
 
 const MAX_URL_LEN: usize = 2048;
 const MAX_COVER_BYTES: usize = 4 * 1024 * 1024;
@@ -145,6 +148,33 @@ pub(crate) struct CoverOutcome {
     pub(crate) http: Duration,
 }
 
+/// A cheap identity for the persisted playback state: the last modification
+/// time and length. Re-reading a multi-megabyte file is unnecessary while the
+/// file has not changed, so the settle loop uses this stamp to skip the parse
+/// between retries.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct StateStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+fn state_stamp(path: &Path) -> Option<StateStamp> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some(StateStamp {
+        modified: metadata.modified().ok(),
+        len: metadata.len(),
+    })
+}
+
+/// Whether the settle loop should read the state again. The first attempt
+/// always reads; later attempts read when the stamp changes. Missing metadata
+/// falls back to reading, and the caller clears the stamp after a sharing
+/// violation so an access failure is retried even when the file looks
+/// unchanged.
+fn state_changed(previous: Option<StateStamp>, current: Option<StateStamp>, attempted: bool) -> bool {
+    !attempted || current.is_none() || previous != current
+}
+
 /// Resolves the queue entry and fetches its image. Runs on the short-lived
 /// fallback thread, never on the worker thread.
 pub(crate) fn fetch_cover(query: &CoverQuery) -> CoverFetch {
@@ -152,23 +182,38 @@ pub(crate) fn fetch_cover(query: &CoverQuery) -> CoverFetch {
     let mut settle = Duration::ZERO;
     let request = (|| {
         let dir = state_dir().ok_or_else(|| CoverFailure::new("state-missing"))?;
+        let state_path = dir.join(STATE_FILE);
         let deadline = state_started + STATE_SETTLE_BUDGET;
+        let mut last_stamp: Option<StateStamp> = None;
+        let mut attempted = false;
+        let mut last_failure: Option<CoverFailure> = None;
         loop {
-            match resolve_cover_from_dir(&dir, query) {
-                Ok(request) => return Ok(request),
-                Err(failure) if state_failure_is_retryable(failure.reason) => {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        return Err(failure);
+            let stamp = state_stamp(&state_path);
+            if state_changed(last_stamp, stamp, attempted) {
+                attempted = true;
+                last_stamp = stamp;
+                match resolve_cover_from_dir(&dir, query) {
+                    Ok(request) => return Ok(request),
+                    Err(failure) if state_failure_is_retryable(failure.reason) => {
+                        // A sharing violation is about access, not content:
+                        // force the next attempt even if the stamp is unchanged.
+                        if failure.reason == "state-unreadable" {
+                            last_stamp = None;
+                        }
+                        last_failure = Some(failure);
                     }
-                    // A stale queue is the expected race: Metrolist is still
-                    // writing the snapshot this lookup started on.
-                    let step = STATE_SETTLE_STEP.min(deadline - now);
-                    std::thread::sleep(step);
-                    settle += step;
+                    Err(failure) => return Err(failure),
                 }
-                Err(failure) => return Err(failure),
             }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(last_failure.unwrap_or_else(|| CoverFailure::new("state-missing")));
+            }
+            // A stale queue is the expected race: Metrolist is still writing
+            // the snapshot this lookup started on.
+            let step = STATE_SETTLE_STEP.min(deadline - now);
+            std::thread::sleep(step);
+            settle += step;
         }
     })();
     let state = state_started.elapsed();
@@ -1127,6 +1172,40 @@ mod tests {
         for reason in ["ineligible", "no-cover-url", "ambiguous-match", "state-too-large"] {
             assert!(!state_failure_is_retryable(reason), "{reason}");
         }
+    }
+
+    #[test]
+    fn state_stamp_gate_rereads_only_after_a_change() {
+        let stamp = StateStamp {
+            modified: Some(SystemTime::UNIX_EPOCH),
+            len: 10,
+        };
+        assert!(state_changed(None, Some(stamp), false), "first attempt");
+        assert!(!state_changed(Some(stamp), Some(stamp), true), "unchanged");
+        assert!(
+            state_changed(Some(stamp), Some(StateStamp { len: 11, ..stamp }), true),
+            "length changed"
+        );
+        assert!(
+            state_changed(
+                Some(stamp),
+                Some(StateStamp {
+                    modified: Some(SystemTime::UNIX_EPOCH + Duration::from_millis(1)),
+                    ..stamp
+                }),
+                true
+            ),
+            "mtime changed"
+        );
+        assert!(state_changed(Some(stamp), None, true), "metadata lost");
+        assert!(state_changed(None, Some(stamp), true), "metadata returned");
+    }
+
+    #[test]
+    fn state_settle_step_keeps_the_retry_count_bounded() {
+        assert!(STATE_SETTLE_STEP > Duration::ZERO);
+        let retries = STATE_SETTLE_BUDGET.as_millis() / STATE_SETTLE_STEP.as_millis();
+        assert!((10..=120).contains(&retries), "settle retries per lookup: {retries}");
     }
 }
 
