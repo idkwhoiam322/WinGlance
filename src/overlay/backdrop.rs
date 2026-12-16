@@ -280,16 +280,16 @@ impl Backdrop {
             self.hide();
             return false;
         }
+        if self.unavailable {
+            self.enabled = false;
+            return false;
+        }
         if !self.hwnd.0.is_null() && self.composition.is_some() && self.blur_amount == Some(blur_amount) {
             self.enabled = true;
             return true;
         }
         if !self.hwnd.0.is_null() && self.blur_amount != Some(blur_amount) {
             self.destroy_material();
-        }
-        if self.unavailable {
-            self.enabled = false;
-            return false;
         }
         match create_backdrop_window().and_then(|hwnd| match CompositionGlass::new(hwnd, blur_amount) {
             Ok(composition) => Ok((hwnd, composition)),
