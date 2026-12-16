@@ -519,7 +519,6 @@ struct PillText {
 }
 
 struct ReducedOverlayBatch {
-    track_sources: Vec<SourceIdentity>,
     events: Vec<MediaEvent>,
 }
 
@@ -528,13 +527,6 @@ struct ReducedOverlayBatch {
 /// order remaining progress updates before display events. `now` is supplied
 /// by the impure shell so tests can pin the merged position timestamp.
 fn reduce_overlay_batch(batch: Vec<Arc<MediaEvent>>, now: Instant) -> ReducedOverlayBatch {
-    let track_sources: Vec<SourceIdentity> = batch
-        .iter()
-        .filter_map(|event| match event.as_ref() {
-            MediaEvent::TrackChanged(track) => Some(track.source_app.clone()),
-            _ => None,
-        })
-        .collect();
     let owned: Vec<MediaEvent> = batch.into_iter().map(media_event_into_owned).collect();
     #[allow(clippy::type_complexity)]
     let progress_by_source: HashMap<SourceIdentity, (Option<f64>, Option<u64>, Option<f64>)> = owned
@@ -591,10 +583,42 @@ fn reduce_overlay_batch(batch: Vec<Arc<MediaEvent>>, now: Instant) -> ReducedOve
         .into_iter()
         .partition(|event| matches!(event, MediaEvent::ProgressChanged { .. }));
     progress.append(&mut other);
-    ReducedOverlayBatch {
-        track_sources,
-        events: progress,
+    ReducedOverlayBatch { events: progress }
+}
+
+/// TrackChanged sources that will actually be accepted as displayed content
+/// in this batch. Only these may suppress a PlaybackStateChanged: a stale
+/// artwork generation is dropped by `receive_events`, and disabled track
+/// notifications only feed the track cache. `artwork_generations` is the
+/// receiver's current per-source watermark; later TrackChanged events in the
+/// same batch advance it in order.
+fn effective_track_sources(
+    events: &[MediaEvent],
+    enabled: bool,
+    enable_track_change: bool,
+    artwork_generations: &HashMap<SourceIdentity, u64>,
+) -> HashSet<SourceIdentity> {
+    let mut sources = HashSet::new();
+    if !enabled || !enable_track_change {
+        return sources;
     }
+    let mut batch_generations: HashMap<SourceIdentity, u64> = HashMap::new();
+    for event in events {
+        let MediaEvent::TrackChanged(track) = event else {
+            continue;
+        };
+        let current = artwork_generations
+            .get(&track.source_app)
+            .copied()
+            .unwrap_or(0)
+            .max(batch_generations.get(&track.source_app).copied().unwrap_or(0));
+        if track.art_generation != 0 && track.art_generation < current {
+            continue;
+        }
+        batch_generations.insert(track.source_app.clone(), track.art_generation.max(current));
+        sources.insert(track.source_app.clone());
+    }
+    sources
 }
 
 /// Pure render decision for the end of `tick`. Sampling/mutation happens in
@@ -621,6 +645,13 @@ fn should_render_this_tick(
         || palette_fade
         || brightness_restore
         || comet_live
+}
+
+/// Terminal stopped state is a tombstone, not resumable media: holding it
+/// across a PersistentCompact auto-hide would re-show the stopped pill when
+/// the foreground clears instead of letting the overlay settle to idle.
+fn holdable_content(event: &MediaEvent) -> bool {
+    !matches!(event, MediaEvent::PlaybackStateChanged(PlaybackState::Stopped, _))
 }
 
 #[cfg(test)]
@@ -668,7 +699,6 @@ mod pure_stage_tests {
             }),
         ];
         let reduced = reduce_overlay_batch(batch, now);
-        assert_eq!(reduced.track_sources, vec!["player", "player"]);
         assert_eq!(reduced.events.len(), 2);
         match &reduced.events[0] {
             MediaEvent::TrackChanged(track) => {
@@ -686,6 +716,30 @@ mod pure_stage_tests {
             }
             _ => panic!("last track should receive the progress merge"),
         }
+    }
+
+    #[test]
+    fn effective_track_sources_excludes_stale_and_disabled_tracks() {
+        let source = SourceIdentity::for_test("player");
+        let stale = MediaEvent::TrackChanged(TrackInfo {
+            source_app: source.clone(),
+            art_generation: 1,
+            ..TrackInfo::default()
+        });
+        let fresh = MediaEvent::TrackChanged(TrackInfo {
+            source_app: source.clone(),
+            art_generation: 3,
+            ..TrackInfo::default()
+        });
+        let mut generations = HashMap::new();
+        generations.insert(source.clone(), 2);
+        assert!(
+            !effective_track_sources(std::slice::from_ref(&stale), true, true, &generations).contains(&source),
+            "a stale generation is dropped by receive_events and cannot win playback suppression"
+        );
+        assert!(effective_track_sources(std::slice::from_ref(&fresh), false, true, &generations).is_empty());
+        assert!(effective_track_sources(std::slice::from_ref(&fresh), true, false, &generations).is_empty());
+        assert!(effective_track_sources(&[fresh], true, true, &generations).contains(&source));
     }
 }
 
@@ -2298,9 +2352,14 @@ impl OverlayState {
             batch.extend(queue.drain(..));
         }
         let ReducedOverlayBatch {
-            track_sources,
             events: progress_events,
         } = reduce_overlay_batch(batch, Instant::now());
+        let effective_track_sources = effective_track_sources(
+            &progress_events,
+            self.enabled,
+            self.config.behavior.enable_track_change,
+            &self.artwork_gen,
+        );
         for event in progress_events {
             // Monotonic artwork generation: drop late decodes that reordered
             // behind a newer track of the same source across a worker restart.
@@ -2530,11 +2589,13 @@ impl OverlayState {
                     // (symbol ♪ -> ⏸/⏹) so a pause right after a track change is
                     // still surfaced. Paused/Stopped from a not-currently-shown
                     // source pass through as a fresh pill.
-                    let track_wins = track_sources.iter().any(|s| s == &source_app)
-                        || self
-                            .pending
-                            .iter()
-                            .any(|e| matches!(e, MediaEvent::TrackChanged(t) if t.source_app == source_app));
+                    let track_wins = effective_track_sources.contains(&source_app)
+                        || (self.enabled
+                            && self.config.behavior.enable_track_change
+                            && self
+                                .pending
+                                .iter()
+                                .any(|e| matches!(e, MediaEvent::TrackChanged(t) if t.source_app == source_app)));
                     let track_pill_shown = matches!(
                         self.content.as_ref(),
                         Some(MediaEvent::TrackChanged(t)) if t.source_app == source_app
@@ -3042,12 +3103,12 @@ impl OverlayState {
             self.content.as_ref(),
             Some(MediaEvent::TrackChanged(track)) if &track.source_app == gone
         );
-        let held_is_gone_track = matches!(
-            self.held_content.as_ref(),
-            Some(MediaEvent::TrackChanged(track)) if &track.source_app == gone
-        );
+        let held_is_gone = self
+            .held_content
+            .as_ref()
+            .is_some_and(|event| Self::event_source(event) == Some(gone));
         let last_is_gone = self.last_track.as_ref().is_some_and(|track| &track.source_app == gone);
-        if !content_is_gone_track && !held_is_gone_track && !last_is_gone {
+        if !content_is_gone_track && !held_is_gone && !last_is_gone {
             return;
         }
         let successor = self.best_successor(Some(gone));
@@ -3067,7 +3128,7 @@ impl OverlayState {
                 return;
             }
         }
-        if held_is_gone_track {
+        if held_is_gone {
             self.held_content = successor.as_ref().map(|track| MediaEvent::TrackChanged(track.clone()));
         }
         if last_is_gone {
@@ -3287,7 +3348,7 @@ impl OverlayState {
         if self.config.overlay.layout == LayoutMode::PersistentCompact
             && (self.persistent_collapse_on_dismiss || !matches!(self.phase, Phase::Hidden))
         {
-            self.held_content = Some(event.clone());
+            self.held_content = holdable_content(&event).then(|| event.clone());
         }
         self.content_rev += 1;
         self.content = Some(event);
@@ -3446,7 +3507,7 @@ impl OverlayState {
         if self.config.overlay.layout == LayoutMode::PersistentCompact
             && (self.persistent_collapse_on_dismiss || !matches!(self.phase, Phase::Hidden))
         {
-            self.held_content = Some(event.clone());
+            self.held_content = holdable_content(&event).then(|| event.clone());
         }
         // A fresh pill invalidates the idle-release deadline: the frame
         // buffers are about to be reused.
@@ -3753,7 +3814,9 @@ impl OverlayState {
             self.last_bar_fraction = Some(fraction);
             moved
         } else {
-            self.last_bar_fraction = None;
+            // Keep `last_bar_fraction` so a paused source's timeline ping is
+            // compared against the last painted bar instead of a `None`
+            // baseline that would force a full render for unchanged pixels.
             false
         };
         // When not playing, estimated_position_secs is left frozen.
@@ -4727,7 +4790,7 @@ impl OverlayState {
                 // show_with_duration will overwrite held_content for that event,
                 // which is correct — the pending event's pill is the one that
                 // was shown and collapsed. If no pending event, the save survives.
-                self.held_content = self.content.clone();
+                self.held_content = self.content.clone().filter(holdable_content);
                 // A pill still inside its display window finishes its duration
                 // before the auto-hide: the collapse-on-dismiss flag set above
                 // routes that dismiss deadline into a full hide instead of the
@@ -6287,6 +6350,68 @@ mod tests {
     }
 
     #[test]
+    fn stale_track_in_batch_does_not_suppress_playback_state() {
+        let config = Config::default();
+        let queue: EventQueue = Arc::new(Mutex::new(VecDeque::new()));
+        let mut state = OverlayState::new(config, queue.clone());
+        state.artwork_gen.insert(SourceIdentity::for_test("youtube-music"), 5);
+
+        queue
+            .lock()
+            .unwrap()
+            .push_back(Arc::new(MediaEvent::PlaybackStateChanged(
+                PlaybackState::Paused,
+                "youtube-music".into(),
+            )));
+        let mut stale = track_for("youtube-music", "Old Song", "Old Artist");
+        stale.art_generation = 3;
+        queue
+            .lock()
+            .unwrap()
+            .push_back(Arc::new(MediaEvent::TrackChanged(stale)));
+        state.receive_events();
+
+        assert_eq!(state.pending.len(), 1, "only the non-stale state pill queues");
+        assert!(matches!(
+            state.pending.front(),
+            Some(MediaEvent::PlaybackStateChanged(PlaybackState::Paused, source))
+                if source == "youtube-music"
+        ));
+    }
+
+    #[test]
+    fn disabled_track_change_in_batch_does_not_suppress_playback_state() {
+        let mut config = Config::default();
+        config.behavior.enable_track_change = false;
+        let queue: EventQueue = Arc::new(Mutex::new(VecDeque::new()));
+        let mut state = OverlayState::new(config, queue.clone());
+
+        queue
+            .lock()
+            .unwrap()
+            .push_back(Arc::new(MediaEvent::PlaybackStateChanged(
+                PlaybackState::Paused,
+                "youtube-music".into(),
+            )));
+        queue
+            .lock()
+            .unwrap()
+            .push_back(Arc::new(MediaEvent::TrackChanged(track_for(
+                "youtube-music",
+                "New Song",
+                "New Artist",
+            ))));
+        state.receive_events();
+
+        assert_eq!(state.pending.len(), 1, "the state pill must not be suppressed");
+        assert!(matches!(
+            state.pending.front(),
+            Some(MediaEvent::PlaybackStateChanged(PlaybackState::Paused, source))
+                if source == "youtube-music"
+        ));
+    }
+
+    #[test]
     fn state_pill_still_shown_without_a_track_change_in_the_batch() {
         let config = Config::default();
         let queue: EventQueue = Arc::new(Mutex::new(VecDeque::new()));
@@ -7543,6 +7668,100 @@ mod tests {
             "the flag must route the dismiss deadline into a full hide instead of the idle fade"
         );
         assert!(!state.hidden_watchdog, "no hide ran, so the watchdog must not be armed");
+    }
+
+    #[test]
+    fn stopped_state_is_not_held_for_persistent_resume() {
+        let mut config = Config::default();
+        config.overlay.layout = LayoutMode::PersistentCompact;
+        let mut state = OverlayState::new(config, EventQueue::default());
+        state.phase = Phase::Shown;
+        state.content = Some(MediaEvent::PlaybackStateChanged(
+            PlaybackState::Stopped,
+            "spotify".into(),
+        ));
+        state.held_content = Some(MediaEvent::TrackChanged(track_for("spotify", "Song", "Artist")));
+        state.dismiss_at = Some(Instant::now() + Duration::from_secs(60));
+        state.test_fg_verdict = Some(ForegroundVerdict {
+            exe: None,
+            fullscreen: true,
+        });
+
+        state.on_foreground_change();
+
+        assert!(
+            state.held_content.is_none(),
+            "a terminal Stopped content must clear the hold instead of resuming later"
+        );
+    }
+
+    #[test]
+    fn stopping_while_auto_hidden_clears_the_held_track() {
+        let mut config = Config::default();
+        config.overlay.layout = LayoutMode::PersistentCompact;
+        config.behavior.hide_for_auto_compact_sources = true;
+        let queue: EventQueue = Arc::new(Mutex::new(VecDeque::new()));
+        let mut state = OverlayState::new(config, queue.clone());
+        state.test_fg_verdict = Some(ForegroundVerdict {
+            exe: None,
+            fullscreen: true,
+        });
+        state.content = Some(MediaEvent::TrackChanged(track_for("spotify", "Song", "Artist")));
+        state.phase = Phase::Shown;
+        state.on_foreground_change();
+        assert!(state.held_content.is_some(), "the track is held while auto-hidden");
+
+        queue
+            .lock()
+            .unwrap()
+            .push_back(Arc::new(MediaEvent::PlaybackStateChanged(
+                PlaybackState::Stopped,
+                "spotify".into(),
+            )));
+        state.receive_events();
+
+        assert!(
+            state.held_content.is_none(),
+            "a terminal stop clears the hold so the next resume settles to idle"
+        );
+    }
+
+    #[test]
+    fn held_playback_state_from_a_gone_source_is_dropped() {
+        let mut state = OverlayState::new(Config::default(), EventQueue::default());
+        state.held_content = Some(MediaEvent::PlaybackStateChanged(
+            PlaybackState::Paused,
+            "spotify".into(),
+        ));
+        state.retire_source_gone(&"spotify".into());
+        assert!(
+            state.held_content.is_none(),
+            "held playback state from a gone source must not resume"
+        );
+    }
+
+    #[test]
+    fn paused_tick_preserves_the_painted_bar_fraction() {
+        let mut config = Config::default();
+        config.overlay.layout = LayoutMode::PersistentCompact;
+        let mut state = OverlayState::new(config, EventQueue::default());
+        let mut track = track_for("spotify", "Song", "Artist");
+        track.playback_state = Some(PlaybackState::Paused);
+        track.duration_secs = Some(100);
+        track.position_secs = Some(25.0);
+        state.content = Some(MediaEvent::TrackChanged(track));
+        state.phase = Phase::Shown;
+        state.last_frame_w = 200;
+        state.last_bar_fraction = Some(0.25);
+        state.progress_duration_secs = Some(100);
+
+        state.tick();
+
+        assert_eq!(state.last_bar_fraction, Some(0.25));
+        assert!(
+            !state.progress_sample_moved(Some(25.0), Some(100)),
+            "an unchanged paused timeline sample must not force a render"
+        );
     }
 
     #[test]
@@ -9225,8 +9444,8 @@ mod tests {
         state.dismiss_at = Some(Instant::now() - Duration::from_millis(10));
         state.tick();
         assert!(
-            matches!(state.phase, Phase::Hidden),
-            "the completed collapse must hide the stopped pill"
+            state.idle_content && !matches!(state.phase, Phase::Hidden),
+            "the completed collapse must retire the stopped pill into the passive idle card"
         );
     }
 
