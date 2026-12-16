@@ -757,8 +757,9 @@ fn is_win32_code(error: &windows::core::Error, code: u32) -> bool {
 /// `LCMapStringEx`; Turkic special-casing is out of scope here because both
 /// sides come from the same machine's APIs.
 pub(crate) fn paths_equal(a: &Path, b: &Path) -> bool {
-    let fa = a.as_os_str().to_string_lossy().to_lowercase();
-    let fb = b.as_os_str().to_string_lossy().to_lowercase();
+    // Paths may use either separator style; normalize before folding case.
+    let fa = a.as_os_str().to_string_lossy().replace('/', "\\").to_lowercase();
+    let fb = b.as_os_str().to_string_lossy().replace('/', "\\").to_lowercase();
     fa == fb
 }
 
@@ -1039,19 +1040,12 @@ pub(crate) fn open_pinned_parent(dir: &Path) -> io::Result<DirGuard> {
         )
     }
     .map_err(to_io)?;
+    let guard = DirGuard { handle };
 
-    let reject = |message: &str| {
-        unsafe {
-            let _ = CloseHandle(handle);
-        }
-        Err(io::Error::other(format!("{message} ({})", dir.display())))
-    };
+    let reject = |message: &str| Err(io::Error::other(format!("{message} ({})", dir.display())));
 
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    if let Err(error) = unsafe { GetFileInformationByHandle(handle, &mut info) } {
-        unsafe {
-            let _ = CloseHandle(handle);
-        }
+    if let Err(error) = unsafe { GetFileInformationByHandle(guard.handle, &mut info) } {
         return Err(to_io(error));
     }
     if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
@@ -1060,23 +1054,15 @@ pub(crate) fn open_pinned_parent(dir: &Path) -> io::Result<DirGuard> {
     if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0 {
         return reject("write root is not a directory");
     }
-    let final_path = final_path_of_raw(handle)?;
-    let expected_path = match long_extended_path(dir) {
-        Ok(path) => path,
-        Err(error) => {
-            unsafe {
-                let _ = CloseHandle(handle);
-            }
-            return Err(error);
-        }
-    };
+    let final_path = final_path_of_raw(guard.handle)?;
+    let expected_path = long_extended_path(dir)?;
     if !paths_equal(&final_path, &expected_path) {
         return reject(&format!(
             "write root final path does not match the expected path (resolved to {})",
             final_path.display()
         ));
     }
-    Ok(DirGuard { handle })
+    Ok(guard)
 }
 
 /// Creates a fixed chain of application-owned directories beneath a trusted
