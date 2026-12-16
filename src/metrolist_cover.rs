@@ -1,4 +1,4 @@
-//! Metrolist album-cover fallback.
+//! Metrolist album-cover fallback (opt-in, off by default).
 //!
 //! Metrolist's desktop SMTC integration can publish a track with no thumbnail
 //! at all: for some tracks its own cover URL is empty, so Windows receives no
@@ -6,11 +6,16 @@
 //! and cover URL, so WinGlance can fill the missing cover without guessing
 //! from title/artist search results.
 //!
-//! The work runs on a short-lived thread owned by the SMTC worker (see
+//! This is the application's only network path. It runs only when the user
+//! sets `behavior.metrolist_cover_fallback = true` in `config.toml` (default
+//! `false`); the SMTC worker samples that setting once at startup and never
+//! reads files or sends requests while it is false. The work runs on a
+//! short-lived thread owned by the SMTC worker (see
 //! `smtc::ListenerState::start_metrolist_cover`). This module only resolves the
 //! current song and fetches its image; the worker applies the result if the
-//! same track is still on the pill. Files are read-only, URLs are limited to
-//! an exact HTTPS host allowlist, and redirects are disabled.
+//! same track is still on the pill. Metrolist's state files are read-only,
+//! URLs are limited to an exact HTTPS host allowlist, redirects are disabled,
+//! and diagnostics never log track titles or artists.
 
 use crate::events::SourceIdentity;
 use serde::Deserialize;

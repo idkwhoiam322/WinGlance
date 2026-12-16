@@ -167,6 +167,7 @@ Expanded rules, in the compact layout the Compact rules):
 | `enable_track_change`           | `true`  | bool   | Show the pill when the track changes    |
 | `enable_playback_state_change`  | `true`  | bool   | Show a small state pill on play/pause   |
 | `notifications_enabled`         | `true`  | bool   | Master switch for pill notifications; mirrors the tray "Toggle notifications" item and is persisted so the toggle survives a restart |
+| `metrolist_cover_fallback`      | `false` | bool   | Explicit opt-in for the Metrolist album-cover fallback. Off by default; `config.toml` only (no Settings UI), and a hand edit requires a restart. See "Metrolist cover fallback and network use" below |
 | `debounce_ms`                   | `200`   | 150-250 | Coalescing window for bursty SMTC events |
 | `history_tooltip_dwell_ms`      | `300`   | 0-2000  | How long the cursor must rest on a history-table cell before its tooltip appears (0 = immediately) |
 | `start_in_tray`                 | `true`  | bool   | Backward-compatible key retained for existing configs. The first-ever launch still opens the tracking window once for setup; later launches are silent, and `false` remains parse-compatible but no longer opens them |
@@ -176,6 +177,33 @@ Expanded rules, in the compact layout the Compact rules):
 | `auto_compact_sources`          | `[]`    | list   | Apps (case-insensitive substrings) that force the Compact layout while `layout` is `"auto"`; empty = only fullscreen compacts |
 | `hide_for_auto_compact_sources` | `true`  | bool   | When `layout` is `"persistent-compact"`, hide the pill while a fullscreen window or a listed `auto_compact_sources` app is the foreground window; resumes when the foreground clears |
 | `pinned_source`                 | —      | string | Preferred source for the persistent pill (same matching rules as `media_sources`, single app). The pill still shows every source's events; when a pill would dismiss (idle fade) it returns to this source's last track while it is still playing. Unset = no pin. The settings picker only offers apps on the Allowed Sources list (when that list is non-empty) — a pin outside it could never fire. What the pill shows when the pinned source stops playing is described below |
+
+### Metrolist cover fallback and network use
+
+WinGlance is offline by default. The only network path is the opt-in
+`behavior.metrolist_cover_fallback` setting, which defaults to `false`.
+
+When enabled, a track whose SMTC source is `Metrolist` and whose media
+properties carry no thumbnail triggers a cover lookup. WinGlance reads
+Metrolist's local queue state read-only from
+`%XDG_CONFIG_HOME%\metrolist\settings-blobs` (or
+`%USERPROFILE%\.config\metrolist\settings-blobs` when `XDG_CONFIG_HOME` is
+unset): `persistentPlaybackState` (capped at 4 MiB) and
+`persistentPlaybackPosition` (capped at 64 KiB). It matches the track
+against the queue and, if the queue entry has no local cover, issues an
+outbound HTTPS GET to one of three allowlisted hosts:
+`yt3.googleusercontent.com`, `lh3.googleusercontent.com`, or
+`i.ytimg.com`. The request uses the Windows system proxy configuration,
+the default HTTPS port only, and disables redirects. Paths are restricted
+to validated ASCII segments; responses are capped at 4 MiB and must be
+JPEG or PNG.
+
+Track metadata (the matched video id or thumbnail URL, and thus the track
+identity) leaves the machine in that request and reaches the third-party
+image host. The fallback never logs track titles or artists in its
+diagnostics. There is no Settings UI toggle; edit `config.toml` and
+restart, or leave the default `false` to guarantee no outbound network
+traffic from WinGlance.
 
 **How the persistent pill behaves when the pinned source stops playing**
 (mid-track, with another source active):

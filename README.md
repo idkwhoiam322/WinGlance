@@ -137,12 +137,20 @@ checks: `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings
 - `src/overlay/` — the raw Win32 layered pill, split into `mod` (state,
   tick, window glue), `morph` (springs, hover decisions, geometry),
   `render` (frame composition, text, vector primitives), `backdrop`
-  (optional Windows Composition glass), and `fullscreen` (display enumeration
-  and fullscreen detection): expand/light/collapse animation, palette + aura
+  (optional Windows Composition glass), `frame_clock` (animation timer
+  posting), and `fullscreen` (display enumeration and fullscreen detection):
+  expand/light/collapse animation, palette + aura
   rendering, vector glyphs, marquee rows, hover expand/dismiss, the
   persistent-compact idle rest, and the progress bar.
 - `src/accessibility.rs` — the UI Automation providers: the pill's read-only
-  name provider and the Settings-pane fragment provider.
+  name provider, the Settings-pane fragment provider, and the picker
+  provider.
+- `src/metrolist_cover.rs` — optional Metrolist album-cover fallback. Off by
+  default (`behavior.metrolist_cover_fallback`); when explicitly enabled it
+  reads Metrolist's local queue state read-only and, only for a Metrolist
+  track without a published thumbnail, performs an HTTPS GET to one of three
+  allowlisted image hosts. See
+  [`docs/configuration.md`](docs/configuration.md#metrolist-cover-fallback-and-network-use).
 - `src/palette.rs` / `src/icon.rs` — the color quantizer and the shell icon
   extraction.
 - `src/main_window.rs` — tracking window, tray icon/menu, history, the
@@ -152,6 +160,8 @@ checks: `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings
 - `src/winapi.rs` / `src/winutil.rs` — a version-stable facade over the raw
   Win32 calls plus shared helpers (window-state boxes, NUL-terminated wide
   copies).
+- `src/localtime.rs` / `src/logging.rs` — local timestamps and the bounded
+  live/crash log writers.
 - `src/positioner.rs` — the drag-to-place sample window.
 
 The foreground overlay is a layered window rendered with GDI and
@@ -178,7 +188,7 @@ rendering pipeline and dedup design.
 
 `ci.yml` runs the Windows format/lint/test/release-build/audit/deny gate plus a
 pinned Rust static-metrics and unused-dependency gate on pushes to
-`main`/`checkpoint` and on pull requests. Cyclomatic/cognitive complexity below
+`main`/`checkpoint`/`dev` and on pull requests. Cyclomatic/cognitive complexity below
 22 and Halstead difficulty below 80 are the project targets. Historical
 platform-boundary functions that already exceed a target are grandfathered by a
 monotonic ratchet: CI rejects new/worsened overages instead of forcing risky

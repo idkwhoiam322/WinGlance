@@ -90,6 +90,14 @@ enable_playback_state_change = true
 # Master switch for pill notifications, mirroring the tray
 # "Toggle notifications" item; persisted so the toggle survives a restart.
 notifications_enabled = true
+# Explicit opt-in for the Metrolist album-cover fallback. When true,
+# WinGlance reads Metrolist's local queue state (read-only) and, for a
+# Metrolist track that publishes no thumbnail, sends an outbound HTTPS GET
+# to one of three allowlisted cover hosts (yt3.googleusercontent.com,
+# lh3.googleusercontent.com, i.ytimg.com) using the system proxy. This is
+# the application's only network path and is off by default; config.toml
+# only (no Settings UI), and a hand edit requires a restart.
+metrolist_cover_fallback = false
 debounce_ms = 200
 # How long the cursor must rest on a history-table cell before its tooltip
 # appears, in milliseconds (0 shows it immediately).

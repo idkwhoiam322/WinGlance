@@ -80,28 +80,40 @@ src/
                        message loop, dual-window event forwarder
   config.rs            Config load/save/normalize (TOML); Overlay/Behavior/AppearanceConfig
   events.rs            TrackInfo/PlaybackState/MediaEvent + WM_APP message ids
-  smtc.rs              Windows.Media.Control SMTC listener; coalesce/debounce/churn handling
+  smtc.rs              Windows.Media.Control SMTC listener; coalesce/debounce/churn handling;
+                       optional Metrolist cover fallback/prefetch gating
+  metrolist_cover.rs   read-only local Metrolist queue matching + allowlisted HTTPS cover fetch
   overlay/
     mod.rs             state, tick, events, hover handling, window/timer glue
     morph.rs           springs, hover decisions, pill geometry
     render.rs          frame composition, text rasterization, vector primitives
+    backdrop.rs        optional Windows Composition glass companion
+    frame_clock.rs     animation timer posting and cadence
     fullscreen.rs      display enumeration, target resolution, fullscreen detection
   main_window.rs       maximized tracking window, history listbox, tray icon + menu,
-                       autostart toggle
+                       Settings pane, autostart toggle
+  accessibility.rs     UI Automation providers (pill, Settings, pickers)
   positioner.rs        pill positioning; receives pushes, posts result via POSITION_MSG;
                        must never reload config from disk (AGENTS.md)
   palette.rs           artwork-derived color palette (confirm exact role from code)
   gdi.rs               GDI helpers (confirm exact role from code)
   icon.rs              icon handling/resources (confirm exact role from code)
+  winapi.rs            version-stable Win32 API facade
   winutil.rs           Win32 utility wrappers (confirm exact role from code)
-  process_picker.rs    process-selection surface (confirm exact role from code)
+  process_picker.rs    owner-drawn process-selection surfaces
   duration_dialog.rs   duration settings dialog (confirm exact role from code)
   autostart.rs         HKCU Run-key start-on-login sync
-  logging.rs           single-run log-Live.log (truncated at startup)
+  localtime.rs         local timestamp formatting helpers
+  logging.rs           single-run log-Live.log (truncated at startup) and crash log
+build.rs               build script
+scripts/
+  check_quality_metrics.py, check_mutation_core.py, pre-commit, setup-hooks.ps1
 docs/
-  architecture.md, development.md, configuration.md, research.md
+  architecture.md, development.md, configuration.md, quality.md, research.md,
+  windows-0.62-migration.md, reviews/FULL_CODE_REVIEW_PROMPT.md,
+  reviews/PACKAGE_FOR_REVIEW.ps1
 .github/workflows/
-  ci.yml      fmt / clippy / test / build / cargo-deny
+  ci.yml      fmt / clippy / test / build / cargo-deny / quality gates
 config.example.toml
 ```
 
@@ -177,7 +189,11 @@ config.example.toml
 ## Depth pass A — Security & threat model
 
 **Threat model (state this explicitly in the report's security pass):** single-user,
-offline desktop app running with the user's own privileges. No network, no accounts. The
+offline desktop app running with the user's own privileges. No accounts. The
+only network path is the opt-in Metrolist cover fallback (`behavior.metrolist_cover_fallback`,
+default `false`), which reads Metrolist's local queue state read-only and,
+for a Metrolist track without a published thumbnail, performs an HTTPS GET to
+one of three allowlisted image hosts. The
 practical attacker is *any other process on the same session* — and one of them (any media
 app) controls the SMTC inputs. Consequences you must assume:
 

@@ -606,6 +606,10 @@ struct ListenerState {
     /// artwork still derives and caches its own palette. Not persisted, so a
     /// cold start begins at the configured accent.
     last_palette: Option<Palette>,
+    /// Explicit opt-in for the Metrolist cover fallback; sampled once from
+    /// the seed at worker construction. While false, no Metrolist queue file
+    /// is read and no cover request is started.
+    metrolist_cover_fallback: bool,
     /// Metrolist cover fallback bytes keyed by the exact SMTC identity that
     /// lacked a thumbnail. Injected back by `hydrate_refresh_track` when
     /// Metrolist recreates its session for the same song; bounded by entry
@@ -656,6 +660,8 @@ struct ListenerState {
 pub(crate) struct ListenerSeed {
     pub(crate) media_sources: Vec<String>,
     pub(crate) debounce_ms: u64,
+    /// Explicit opt-in for the Metrolist cover fallback (network egress).
+    pub(crate) metrolist_cover_fallback: bool,
 }
 
 /// Exclusion maps shared across worker generations: created in `main` and
@@ -1120,6 +1126,7 @@ impl ListenerState {
             palette_per_identity: HashMap::new(),
             palette_cache_order: VecDeque::new(),
             last_palette: None,
+            metrolist_cover_fallback: seed.metrolist_cover_fallback,
             metrolist_cover_cache: HashMap::new(),
             metrolist_cover_cache_order: VecDeque::new(),
             metrolist_cover_cache_bytes: 0,
@@ -1687,7 +1694,7 @@ impl ListenerState {
     /// The source check keeps the cache scoped even if another app ever
     /// publishes the same friendly label.
     fn metrolist_cached_cover(&self, track: &TrackInfo) -> Option<Arc<[u8]>> {
-        if !crate::metrolist_cover::is_metrolist(&track.source_app) {
+        if !self.metrolist_cover_fallback || !crate::metrolist_cover::is_metrolist(&track.source_app) {
             return None;
         }
         let key = CoverKey::new(&track.source_app, &track.title, &track.artist);
@@ -1700,7 +1707,8 @@ impl ListenerState {
     /// persisted queue and fetches. Results are applied by identity when they
     /// come back, never assumed current.
     fn start_metrolist_cover(&mut self, track: &TrackInfo) {
-        if !crate::metrolist_cover::is_metrolist(&track.source_app)
+        if !self.metrolist_cover_fallback
+            || !crate::metrolist_cover::is_metrolist(&track.source_app)
             || track.artwork.is_some()
             || track.title.trim().is_empty()
         {
@@ -1753,17 +1761,11 @@ impl ListenerState {
         match spawn {
             Ok(_) => {
                 self.metrolist_cover_in_flight.insert(key);
-                debug!(
-                    "metrolist cover fallback started | title={:?} | artist={:?} | duration={:?}s",
-                    track.title, track.artist, track.duration_secs
-                );
+                debug!("metrolist cover fallback started");
             }
             Err(error) => {
                 self.record_metrolist_cover_failure(key, "thread-spawn");
-                debug!(
-                    "metrolist cover fallback failed | reason=thread-spawn | detail={error} | title={:?} | artist={:?}",
-                    track.title, track.artist
-                );
+                debug!("metrolist cover fallback failed | reason=thread-spawn | detail={error}");
             }
         }
     }
@@ -1802,13 +1804,11 @@ impl ListenerState {
                             "track-changed"
                         };
                         debug!(
-                            "metrolist cover fallback skipped | reason={reason} | state=cached | via={via} | host={host} | bytes={bytes} | prefetch={prefetched} | total_ms={total_ms} | state_ms={state_ms} | settle_ms={settle_ms} | http_ms={http_ms} | open_ms={open_ms} | title={:?} | artist={:?}",
-                            key.title, key.artist
+                            "metrolist cover fallback skipped | reason={reason} | state=cached | via={via} | host={host} | bytes={bytes} | prefetch={prefetched} | total_ms={total_ms} | state_ms={state_ms} | settle_ms={settle_ms} | http_ms={http_ms} | open_ms={open_ms}"
                         );
                     } else {
                         debug!(
-                            "metrolist cover fallback applied | state=refresh | via={via} | host={host} | bytes={bytes} | prefetch={prefetched} | total_ms={total_ms} | state_ms={state_ms} | settle_ms={settle_ms} | http_ms={http_ms} | open_ms={open_ms} | title={:?} | artist={:?}",
-                            key.title, key.artist
+                            "metrolist cover fallback applied | state=refresh | via={via} | host={host} | bytes={bytes} | prefetch={prefetched} | total_ms={total_ms} | state_ms={state_ms} | settle_ms={settle_ms} | http_ms={http_ms} | open_ms={open_ms}"
                         );
                         for session in targets {
                             if let Err(error) = self.refresh_session(&session, true) {
@@ -1821,12 +1821,12 @@ impl ListenerState {
                     self.record_metrolist_cover_failure(key.clone(), failure.reason);
                     match failure.detail {
                         Some(detail) => debug!(
-                            "metrolist cover fallback failed | reason={} | detail={} | total_ms={total_ms} | state_ms={state_ms} | settle_ms={settle_ms} | http_ms={http_ms} | open_ms={open_ms} | title={:?} | artist={:?}",
-                            failure.reason, detail, key.title, key.artist
+                            "metrolist cover fallback failed | reason={} | detail={} | total_ms={total_ms} | state_ms={state_ms} | settle_ms={settle_ms} | http_ms={http_ms} | open_ms={open_ms}",
+                            failure.reason, detail
                         ),
                         None => debug!(
-                            "metrolist cover fallback failed | reason={} | total_ms={total_ms} | state_ms={state_ms} | settle_ms={settle_ms} | http_ms={http_ms} | open_ms={open_ms} | title={:?} | artist={:?}",
-                            failure.reason, key.title, key.artist
+                            "metrolist cover fallback failed | reason={} | total_ms={total_ms} | state_ms={state_ms} | settle_ms={settle_ms} | http_ms={http_ms} | open_ms={open_ms}",
+                            failure.reason
                         ),
                     }
                 }
@@ -1838,7 +1838,10 @@ impl ListenerState {
     /// shown. Resolution and networking run on a separate short-lived thread
     /// so the current track's fallback and the worker loop never wait for it.
     fn start_metrolist_prefetch(&mut self, track: &TrackInfo) {
-        if !crate::metrolist_cover::is_metrolist(&track.source_app) || track.title.trim().is_empty() {
+        if !self.metrolist_cover_fallback
+            || !crate::metrolist_cover::is_metrolist(&track.source_app)
+            || track.title.trim().is_empty()
+        {
             return;
         }
         let key = CoverKey::new(&track.source_app, &track.title, &track.artist);
@@ -1897,18 +1900,12 @@ impl ListenerState {
             });
         match spawn {
             Ok(_) => {
-                debug!(
-                    "metrolist cover prefetch started | title={:?} | artist={:?} | duration={:?}s",
-                    query.key.title, query.key.artist, query.duration_secs
-                );
+                debug!("metrolist cover prefetch started");
                 self.metrolist_prefetch_generation = generation;
                 self.metrolist_prefetch_in_flight = Some((generation, query.key, started_at));
             }
             Err(error) => {
-                debug!(
-                    "metrolist cover prefetch failed | reason=thread-spawn | detail={error} | title={:?} | artist={:?}",
-                    query.key.title, query.key.artist
-                );
+                debug!("metrolist cover prefetch failed | reason=thread-spawn | detail={error}");
             }
         }
     }
@@ -1923,10 +1920,7 @@ impl ListenerState {
                 .as_ref()
                 .is_some_and(|(generation, _, _)| *generation == outcome.generation);
             if !owns_slot {
-                debug!(
-                    "metrolist cover prefetch discarded | reason=stale-generation | title={:?} | artist={:?}",
-                    outcome.query.key.title, outcome.query.key.artist
-                );
+                debug!("metrolist cover prefetch discarded | reason=stale-generation");
                 continue;
             }
             self.metrolist_prefetch_in_flight = None;
@@ -1938,29 +1932,26 @@ impl ListenerState {
             match outcome.result {
                 Ok(art) => {
                     let Some(key) = outcome.key else {
-                        debug!(
-                            "metrolist cover prefetch failed | reason=no-cover-key | total_ms={total_ms} | title={:?} | artist={:?}",
-                            outcome.query.key.title, outcome.query.key.artist
-                        );
+                        debug!("metrolist cover prefetch failed | reason=no-cover-key | total_ms={total_ms}");
                         continue;
                     };
                     let via = art.via;
                     let host = art.host;
                     let bytes = art.bytes.len();
-                    self.store_metrolist_prefetch(key.clone(), art.bytes);
+                    self.store_metrolist_prefetch(key, art.bytes);
                     self.metrolist_prefetch_done = Some((outcome.query.key, Instant::now()));
                     debug!(
-                        "metrolist cover prefetch cached | key={key:?} | via={via} | host={host} | bytes={bytes} | total_ms={total_ms} | state_ms={state_ms} | settle_ms={settle_ms} | http_ms={http_ms} | open_ms={open_ms}"
+                        "metrolist cover prefetch cached | via={via} | host={host} | bytes={bytes} | total_ms={total_ms} | state_ms={state_ms} | settle_ms={settle_ms} | http_ms={http_ms} | open_ms={open_ms}"
                     );
                 }
                 Err(failure) => match failure.detail {
                     Some(detail) => debug!(
-                        "metrolist cover prefetch failed | reason={} | detail={} | total_ms={total_ms} | state_ms={state_ms} | settle_ms={settle_ms} | http_ms={http_ms} | open_ms={open_ms} | title={:?} | artist={:?}",
-                        failure.reason, detail, outcome.query.key.title, outcome.query.key.artist
+                        "metrolist cover prefetch failed | reason={} | detail={} | total_ms={total_ms} | state_ms={state_ms} | settle_ms={settle_ms} | http_ms={http_ms} | open_ms={open_ms}",
+                        failure.reason, detail
                     ),
                     None => debug!(
-                        "metrolist cover prefetch failed | reason={} | total_ms={total_ms} | state_ms={state_ms} | settle_ms={settle_ms} | http_ms={http_ms} | open_ms={open_ms} | title={:?} | artist={:?}",
-                        failure.reason, outcome.query.key.title, outcome.query.key.artist
+                        "metrolist cover prefetch failed | reason={} | total_ms={total_ms} | state_ms={state_ms} | settle_ms={settle_ms} | http_ms={http_ms} | open_ms={open_ms}",
+                        failure.reason
                     ),
                 },
             }
@@ -1977,14 +1968,14 @@ impl ListenerState {
         }
     }
 
-    fn store_metrolist_prefetch(&mut self, song_id: String, bytes: Arc<[u8]>) {
+    fn store_metrolist_prefetch(&mut self, key: String, bytes: Arc<[u8]>) {
         let size = bytes.len();
         if size > METROLIST_PREFETCH_BYTES {
             return;
         }
-        if let Some(old) = self.metrolist_prefetch_cache.remove(&song_id) {
+        if let Some(old) = self.metrolist_prefetch_cache.remove(&key) {
             self.metrolist_prefetch_bytes = self.metrolist_prefetch_bytes.saturating_sub(old.len());
-            if let Some(position) = self.metrolist_prefetch_order.iter().position(|entry| entry == &song_id) {
+            if let Some(position) = self.metrolist_prefetch_order.iter().position(|entry| entry == &key) {
                 self.metrolist_prefetch_order.remove(position);
             }
         }
@@ -1999,9 +1990,9 @@ impl ListenerState {
                 self.metrolist_prefetch_bytes = self.metrolist_prefetch_bytes.saturating_sub(old.len());
             }
         }
-        self.metrolist_prefetch_cache.insert(song_id.clone(), bytes);
+        self.metrolist_prefetch_cache.insert(key.clone(), bytes);
         self.metrolist_prefetch_bytes += size;
-        self.metrolist_prefetch_order.push_back(song_id);
+        self.metrolist_prefetch_order.push_back(key);
     }
 
     /// Subscribed sessions whose committed state still shows the queried
@@ -5605,6 +5596,26 @@ mod tests {
     }
 
     #[test]
+    fn metrolist_fallback_stays_disabled_without_explicit_opt_in() {
+        let mut state = listener_state_for_exclusion_tests();
+        assert!(!state.metrolist_cover_fallback);
+        let track = TrackInfo {
+            title: "Current".into(),
+            artist: "Artist".into(),
+            source_app: "Metrolist".into(),
+            ..TrackInfo::default()
+        };
+        state.start_metrolist_cover(&track);
+        state.start_metrolist_prefetch(&track);
+        assert!(state.metrolist_cover_in_flight.is_empty());
+        assert!(state.metrolist_prefetch_pending.is_none());
+        assert!(state.metrolist_prefetch_in_flight.is_none());
+        assert!(state.metrolist_cover_cache.is_empty());
+        assert!(state.metrolist_prefetch_cache.is_empty());
+        std::mem::forget(state);
+    }
+
+    #[test]
     fn departed_sources_are_pruned_from_icon_order_and_artwork_generations() {
         let active = sid("active");
         let gone = sid("gone");
@@ -6658,6 +6669,7 @@ mod tests {
             ListenerSeed {
                 media_sources: Vec::new(),
                 debounce_ms: 1,
+                metrolist_cover_fallback: false,
             },
             output,
             Arc::new(AtomicU64::new(0)),
@@ -6687,6 +6699,7 @@ mod tests {
             ListenerSeed {
                 media_sources: vec!["YouTube-Music".to_string()],
                 debounce_ms: 1,
+                metrolist_cover_fallback: false,
             },
             output,
             Arc::new(AtomicU64::new(0)),
@@ -6724,6 +6737,7 @@ mod tests {
             ListenerSeed {
                 media_sources: vec!["old-app".to_string()],
                 debounce_ms: 200,
+                metrolist_cover_fallback: false,
             },
             output,
             Arc::new(AtomicU64::new(0)),
@@ -6790,6 +6804,7 @@ mod tests {
             ListenerSeed {
                 media_sources: vec!["old-app".to_string()],
                 debounce_ms: 200,
+                metrolist_cover_fallback: false,
             },
             output,
             Arc::new(AtomicU64::new(0)),
@@ -6842,6 +6857,7 @@ mod tests {
             ListenerSeed {
                 media_sources: vec!["seed-app".to_string()],
                 debounce_ms: 200,
+                metrolist_cover_fallback: false,
             },
             output,
             Arc::new(AtomicU64::new(0)),
@@ -6894,6 +6910,7 @@ mod tests {
             ListenerSeed {
                 media_sources: vec![],
                 debounce_ms: 200,
+                metrolist_cover_fallback: false,
             },
             output,
             Arc::new(AtomicU64::new(0)),

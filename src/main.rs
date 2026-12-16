@@ -1291,6 +1291,7 @@ fn main() -> Result<()> {
                     smtc::ListenerSeed {
                         media_sources: cfg.behavior.media_sources.clone(),
                         debounce_ms: cfg.behavior.debounce_ms,
+                        metrolist_cover_fallback: cfg.behavior.metrolist_cover_fallback,
                     }
                 };
                 let worker = thread::Builder::new()
