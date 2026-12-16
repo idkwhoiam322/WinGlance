@@ -627,12 +627,16 @@ struct ListenerState {
     metrolist_prefetch_cache: HashMap<String, Arc<[u8]>>,
     metrolist_prefetch_order: VecDeque<String>,
     metrolist_prefetch_bytes: usize,
-    /// The current track's identity whose prefetch thread is running, and its
-    /// spawn time (the stale watchdog).
-    metrolist_prefetch_in_flight: Option<(CoverKey, Instant)>,
+    /// The current track's identity whose prefetch thread is running, its
+    /// request generation, and its spawn time (the stale watchdog).
+    metrolist_prefetch_in_flight: Option<(u64, CoverKey, Instant)>,
     /// A track change that arrived while a prefetch was in flight. Newest wins;
     /// it starts as soon as the in-flight result is drained.
     metrolist_prefetch_pending: Option<CoverQuery>,
+    /// Monotonic request id for prefetch threads. Completion is accepted only
+    /// when it still owns the in-flight slot, so a late thread from an older
+    /// request cannot overwrite or clear a newer request's state.
+    metrolist_prefetch_generation: u64,
     /// The last identity whose next-entry prefetch succeeded, so an
     /// artwork-gain re-emit of the same track does not fetch twice.
     metrolist_prefetch_done: Option<(CoverKey, Instant)>,
@@ -1127,6 +1131,7 @@ impl ListenerState {
             metrolist_prefetch_bytes: 0,
             metrolist_prefetch_in_flight: None,
             metrolist_prefetch_pending: None,
+            metrolist_prefetch_generation: 0,
             metrolist_prefetch_done: None,
             metrolist_prefetch_tx,
             metrolist_prefetch_rx,
@@ -1839,7 +1844,7 @@ impl ListenerState {
         if self.metrolist_prefetch_recently_done(&key) {
             return;
         }
-        if let Some((in_flight, started)) = &self.metrolist_prefetch_in_flight {
+        if let Some((_, in_flight, started)) = &self.metrolist_prefetch_in_flight {
             if in_flight == &key {
                 return;
             }
@@ -1868,12 +1873,14 @@ impl ListenerState {
         let tx = self.metrolist_prefetch_tx.clone();
         let signal_tx = self.signal_tx.clone();
         let started_at = Instant::now();
+        let generation = self.metrolist_prefetch_generation.wrapping_add(1);
         let thread_query = query.clone();
         let spawn = std::thread::Builder::new()
             .name("WinGlance-metrolist-prefetch".to_owned())
             .spawn(move || {
                 let fetch = crate::metrolist_cover::fetch_next_cover(&thread_query);
                 let _ = tx.send(CoverPrefetchOutcome {
+                    generation,
                     query: thread_query,
                     song_id: fetch.song_id,
                     result: fetch.result,
@@ -1893,7 +1900,8 @@ impl ListenerState {
                     "metrolist cover prefetch started | title={:?} | artist={:?} | duration={:?}s",
                     query.key.title, query.key.artist, query.duration_secs
                 );
-                self.metrolist_prefetch_in_flight = Some((query.key, started_at));
+                self.metrolist_prefetch_generation = generation;
+                self.metrolist_prefetch_in_flight = Some((generation, query.key, started_at));
             }
             Err(error) => {
                 debug!(
@@ -1909,13 +1917,18 @@ impl ListenerState {
     /// entry's song id; the fallback consumes them on the next track change.
     fn drain_metrolist_prefetch(&mut self) {
         while let Ok(outcome) = self.metrolist_prefetch_rx.try_recv() {
-            if self
+            let owns_slot = self
                 .metrolist_prefetch_in_flight
                 .as_ref()
-                .is_some_and(|(key, _)| key == &outcome.query.key)
-            {
-                self.metrolist_prefetch_in_flight = None;
+                .is_some_and(|(generation, _, _)| *generation == outcome.generation);
+            if !owns_slot {
+                debug!(
+                    "metrolist cover prefetch discarded | reason=stale-generation | title={:?} | artist={:?}",
+                    outcome.query.key.title, outcome.query.key.artist
+                );
+                continue;
             }
+            self.metrolist_prefetch_in_flight = None;
             let total_ms = outcome.started_at.elapsed().as_millis();
             let state_ms = outcome.state.as_millis();
             let settle_ms = outcome.settle.as_millis();
@@ -2917,8 +2930,13 @@ impl ListenerState {
         // gone, so the recreation gate can never consult it again).
         self.budget_stripped_art
             .retain(|source| active.contains(source) || self.terminal_pending.contains_key(source));
-        self.icon_cache
-            .retain(|source, _| active.contains(source) || self.terminal_pending.contains_key(source));
+        prune_icon_and_art_generation_caches(
+            &active,
+            &self.terminal_pending,
+            &mut self.icon_cache,
+            &mut self.icon_cache_order,
+            &mut self.artwork_generations,
+        );
         self.last_emit_at
             .retain(|source, _| active.contains(source) || self.terminal_pending.contains_key(source));
         // Dedup tombstones survive active prune for a window so a switch-back
@@ -4258,6 +4276,22 @@ fn next_art_generation(state: &mut ListenerState, source: &SourceIdentity, decod
     *generation
 }
 
+/// Prunes the LRU order and artwork generation maps alongside `icon_cache`
+/// when a source departs. A source still inside the terminal-Stop grace keeps
+/// its entries, matching the other source-keyed caches.
+fn prune_icon_and_art_generation_caches(
+    active: &HashSet<SourceIdentity>,
+    terminal_pending: &HashMap<SourceIdentity, Instant>,
+    icon_cache: &mut HashMap<SourceIdentity, Option<Arc<[u8]>>>,
+    icon_cache_order: &mut VecDeque<SourceIdentity>,
+    artwork_generations: &mut HashMap<SourceIdentity, u64>,
+) {
+    let keep = |source: &SourceIdentity| active.contains(source) || terminal_pending.contains_key(source);
+    icon_cache.retain(|source, _| keep(source));
+    icon_cache_order.retain(|source| keep(source) && icon_cache.contains_key(source));
+    artwork_generations.retain(|source, _| keep(source));
+}
+
 /// Inserts (or replaces) a source's last-emitted track, enforcing the retained
 /// artwork budget: if the new artwork would push the total past
 /// `MAX_RETAINED_ARTWORK_BYTES`, the artwork bytes are dropped (metadata
@@ -5396,16 +5430,25 @@ fn read_thumbnail_from(reference: &IRandomAccessStreamReference, timeout: Option
     }
     let size = size as u32;
     let buffer = Buffer::Create(size).map_err(|e| anyhow::Error::new(e).context("Buffer::Create failed"))?;
-    wait_async_progress(
-        &stream
-            .ReadAsync(&buffer, size, InputStreamOptions::None)
-            .map_err(|e| anyhow::Error::new(e).context("ReadAsync failed"))?,
-        timeout,
-    )
-    .map_err(|e| e.context("ReadAsync get failed"))?;
-    let reader =
-        DataReader::FromBuffer(&buffer).map_err(|e| anyhow::Error::new(e).context("DataReader::FromBuffer failed"))?;
-    let mut data = vec![0u8; size as usize];
+    let read_op = stream
+        .ReadAsync(&buffer, size, InputStreamOptions::None)
+        .map_err(|e| anyhow::Error::new(e).context("ReadAsync failed"))?;
+    let returned = wait_async_progress(&read_op, timeout).map_err(|e| e.context("ReadAsync get failed"))?;
+    let status = read_op
+        .Status()
+        .map_err(|e| anyhow::Error::new(e).context("ReadAsync status failed"))?;
+    if status != AsyncStatus::Completed {
+        anyhow::bail!("ReadAsync did not complete successfully: status={status:?}");
+    }
+    let read_len = returned
+        .Length()
+        .map_err(|e| anyhow::Error::new(e).context("ReadAsync length failed"))?;
+    if read_len != size {
+        anyhow::bail!("ReadAsync short read: read={read_len} declared={size}");
+    }
+    let reader = DataReader::FromBuffer(&returned)
+        .map_err(|e| anyhow::Error::new(e).context("DataReader::FromBuffer failed"))?;
+    let mut data = vec![0u8; read_len as usize];
     reader
         .ReadBytes(&mut data)
         .map_err(|e| anyhow::Error::new(e).context("ReadBytes failed"))?;
@@ -5558,6 +5601,119 @@ mod tests {
             metrolist_cover_failure_ttl("ambiguous-match", 1),
             METROLIST_COVER_STABLE_TTL
         );
+    }
+
+    #[test]
+    fn departed_sources_are_pruned_from_icon_order_and_artwork_generations() {
+        let active = sid("active");
+        let gone = sid("gone");
+        let grace = sid("grace");
+        let mut icon_cache = HashMap::from([
+            (active.clone(), Some(Arc::from(&[1u8][..]))),
+            (gone.clone(), None),
+            (grace.clone(), None),
+        ]);
+        let mut icon_cache_order = VecDeque::from([gone.clone(), active.clone(), grace.clone()]);
+        let mut artwork_generations = HashMap::from([(active.clone(), 2), (gone.clone(), 9), (grace.clone(), 4)]);
+        let active_set = HashSet::from([active.clone()]);
+        let terminal_pending = HashMap::from([(grace.clone(), Instant::now())]);
+
+        prune_icon_and_art_generation_caches(
+            &active_set,
+            &terminal_pending,
+            &mut icon_cache,
+            &mut icon_cache_order,
+            &mut artwork_generations,
+        );
+
+        assert!(!icon_cache.contains_key(&gone));
+        assert_eq!(icon_cache_order, VecDeque::from([active.clone(), grace.clone()]));
+        assert_eq!(icon_cache.len(), icon_cache_order.len());
+        assert_eq!(artwork_generations.get(&active), Some(&2));
+        assert_eq!(artwork_generations.get(&grace), Some(&4));
+        assert!(!artwork_generations.contains_key(&gone));
+    }
+
+    #[test]
+    fn stale_prefetch_completion_cannot_clear_or_overwrite_the_current_slot() {
+        let mut state = listener_state_for_exclusion_tests();
+        let key = CoverKey::new(&sid("Metrolist"), "Current", "Artist");
+        state.metrolist_prefetch_generation = 2;
+        state.metrolist_prefetch_in_flight = Some((2, key.clone(), Instant::now()));
+        state.metrolist_prefetch_pending = Some(CoverQuery {
+            key: CoverKey::new(&sid("Metrolist"), "Next", "Artist"),
+            duration_secs: Some(180),
+        });
+
+        state
+            .metrolist_prefetch_tx
+            .send(CoverPrefetchOutcome {
+                generation: 1,
+                query: CoverQuery {
+                    key: key.clone(),
+                    duration_secs: Some(180),
+                },
+                song_id: Some("STALE000001".to_owned()),
+                result: Ok(crate::metrolist_cover::CoverArt {
+                    bytes: Arc::from(&[1u8, 2, 3][..]),
+                    via: "thumbnail",
+                    host: "i.ytimg.com",
+                }),
+                started_at: Instant::now(),
+                state: Duration::ZERO,
+                settle: Duration::ZERO,
+                http: Duration::ZERO,
+                open: Duration::ZERO,
+            })
+            .unwrap();
+        state.drain_metrolist_prefetch();
+
+        assert!(!state.metrolist_prefetch_cache.contains_key("STALE000001"));
+        assert!(
+            state.metrolist_prefetch_in_flight.is_some(),
+            "an older completion must not clear the newer request's in-flight slot"
+        );
+        assert!(
+            state.metrolist_prefetch_pending.is_some(),
+            "an older completion must not clear the newer pending request"
+        );
+
+        // The owning request still completes normally.
+        state
+            .metrolist_prefetch_tx
+            .send(CoverPrefetchOutcome {
+                generation: 2,
+                query: CoverQuery {
+                    key,
+                    duration_secs: Some(180),
+                },
+                song_id: Some("CURRENT0001".to_owned()),
+                result: Ok(crate::metrolist_cover::CoverArt {
+                    bytes: Arc::from(&[4u8, 5, 6][..]),
+                    via: "thumbnail",
+                    host: "i.ytimg.com",
+                }),
+                started_at: Instant::now(),
+                state: Duration::ZERO,
+                settle: Duration::ZERO,
+                http: Duration::ZERO,
+                open: Duration::ZERO,
+            })
+            .unwrap();
+        // Clear pending so the accepted completion does not spawn a real
+        // fetch thread against the user's filesystem in a unit test.
+        state.metrolist_prefetch_pending = None;
+        state.drain_metrolist_prefetch();
+
+        assert!(state.metrolist_prefetch_in_flight.is_none());
+        assert!(state.metrolist_prefetch_cache.contains_key("CURRENT0001"));
+        assert!(
+            state
+                .metrolist_prefetch_done
+                .as_ref()
+                .is_some_and(|(done, _)| done.title == "Current")
+        );
+        std::mem::forget(state);
     }
 
     #[test]
@@ -8905,6 +9061,7 @@ mod tests {
     struct ReadShared {
         handler: Option<SendReadHandler>,
         op: Option<IAsyncOperationWithProgress<IBuffer, u32>>,
+        status: AsyncStatus,
     }
 
     /// The ReadAsync operation, configurable like the wait mocks:
@@ -8912,14 +9069,33 @@ mod tests {
     /// — the wedged read, so wait_async_progress times out; `Some(delay)`
     /// spawns a thread that invokes it `delay` after SetCompleted installs
     /// it — the completion race, so the wait wakes on the signal. The buffer
-    /// the stream filled is what GetResults hands back.
+    /// the stream filled is what GetResults hands back. `complete_status`
+    /// lets failure tests report an error/canceled result without an error
+    /// HRESULT from GetResults.
     #[implement(IAsyncOperationWithProgress<IBuffer, u32>, IAsyncInfo)]
     struct MockProgressReadOp {
         buffer: IBuffer,
         fire_after: Option<Duration>,
+        complete_status: AsyncStatus,
         shared: Arc<Mutex<ReadShared>>,
     }
-    mock_async_info!(MockProgressReadOp_Impl, AsyncStatus::Started);
+    impl IAsyncInfo_Impl for MockProgressReadOp_Impl {
+        fn Id(&self) -> windows::core::Result<u32> {
+            Ok(1)
+        }
+        fn Status(&self) -> windows::core::Result<AsyncStatus> {
+            Ok(self.shared.lock().unwrap().status)
+        }
+        fn ErrorCode(&self) -> windows::core::Result<windows::core::HRESULT> {
+            Ok(windows::core::HRESULT(0))
+        }
+        fn Cancel(&self) -> windows::core::Result<()> {
+            Ok(())
+        }
+        fn Close(&self) -> windows::core::Result<()> {
+            Ok(())
+        }
+    }
     impl IAsyncOperationWithProgress_Impl<IBuffer, u32> for MockProgressReadOp_Impl {
         fn SetProgress(
             &self,
@@ -8939,6 +9115,7 @@ mod tests {
             drop(guard);
             if let Some(delay) = self.fire_after {
                 let shared = self.shared.clone();
+                let complete_status = self.complete_status;
                 // See the completed-handler mock: a panic on this detached
                 // thread aborts the test process. Return quietly if the
                 // op/handler clones are already gone, and ignore `Invoke`'s
@@ -8947,12 +9124,13 @@ mod tests {
                     std::thread::sleep(delay);
                     let (handler, op) = {
                         let mut guard = shared.lock().unwrap();
+                        guard.status = complete_status;
                         match (guard.handler.clone(), guard.op.take()) {
                             (Some(handler), Some(op)) => (handler, op),
                             _ => return,
                         }
                     };
-                    let _ = handler.0.Invoke(&op, AsyncStatus::Completed);
+                    let _ = handler.0.Invoke(&op, complete_status);
                 });
             }
             Ok(())
@@ -8981,6 +9159,8 @@ mod tests {
     struct MockStream {
         bytes: Vec<u8>,
         read_fire_after: Option<Duration>,
+        read_fill_override: Option<u32>,
+        read_complete_status: AsyncStatus,
     }
     impl IClosable_Impl for MockStream_Impl {
         fn Close(&self) -> windows::core::Result<()> {
@@ -9006,16 +9186,22 @@ mod tests {
             // whose wait never reaches the read).
             let access: IBufferByteAccess = ibuf.cast()?;
             let data = unsafe { access.Buffer()? };
-            let n = count.min(self.bytes.len() as u32);
+            let n = self
+                .read_fill_override
+                .unwrap_or(count)
+                .min(count)
+                .min(self.bytes.len() as u32);
             unsafe { std::ptr::copy_nonoverlapping(self.bytes.as_ptr(), data, n as usize) };
             ibuf.SetLength(n)?;
             let shared = Arc::new(Mutex::new(ReadShared {
                 handler: None,
                 op: None,
+                status: AsyncStatus::Started,
             }));
             let op: IAsyncOperationWithProgress<IBuffer, u32> = MockProgressReadOp {
                 buffer: ibuf.clone(),
                 fire_after: self.read_fire_after,
+                complete_status: self.read_complete_status,
                 shared: shared.clone(),
             }
             .into();
@@ -9287,6 +9473,8 @@ mod tests {
         let stream: IRandomAccessStreamWithContentType = MockStream {
             bytes: artwork.clone(),
             read_fire_after: Some(FIRE_AFTER),
+            read_fill_override: None,
+            read_complete_status: AsyncStatus::Completed,
         }
         .into();
         let op: IAsyncOperation<IRandomAccessStreamWithContentType> = ReadyStreamOp { stream: stream.clone() }.into();
@@ -9318,6 +9506,50 @@ mod tests {
     }
 
     #[test]
+    fn read_thumbnail_rejects_a_short_stream_read() {
+        let stream: IRandomAccessStreamWithContentType = MockStream {
+            bytes: vec![0xAB; 128],
+            read_fire_after: Some(Duration::from_millis(5)),
+            read_fill_override: Some(64),
+            read_complete_status: AsyncStatus::Completed,
+        }
+        .into();
+        let op: IAsyncOperation<IRandomAccessStreamWithContentType> = ReadyStreamOp { stream: stream.clone() }.into();
+        let reference: IRandomAccessStreamReference = MockReference { op }.into();
+
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok();
+        let err = read_thumbnail_from(&reference, Some(Duration::from_millis(200)))
+            .expect_err("a read shorter than the declared stream must be rejected");
+        unsafe { CoUninitialize() };
+        assert!(
+            format!("{err:#}").contains("short read"),
+            "the error must explain the incomplete read, got {err:#}"
+        );
+    }
+
+    #[test]
+    fn read_thumbnail_rejects_a_failed_read_async_result() {
+        let stream: IRandomAccessStreamWithContentType = MockStream {
+            bytes: vec![0xCD; 128],
+            read_fire_after: Some(Duration::from_millis(5)),
+            read_fill_override: None,
+            read_complete_status: AsyncStatus::Error,
+        }
+        .into();
+        let op: IAsyncOperation<IRandomAccessStreamWithContentType> = ReadyStreamOp { stream: stream.clone() }.into();
+        let reference: IRandomAccessStreamReference = MockReference { op }.into();
+
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok();
+        let err = read_thumbnail_from(&reference, Some(Duration::from_millis(200)))
+            .expect_err("a failed ReadAsync status must be rejected");
+        unsafe { CoUninitialize() };
+        assert!(
+            format!("{err:#}").contains("did not complete successfully"),
+            "the error must report the unsuccessful status, got {err:#}"
+        );
+    }
+
+    #[test]
     fn read_thumbnail_readasync_timeout_flows_through_the_pipeline() {
         // The second artwork wait, closed: OpenReadAsync succeeds (the
         // completed fast path), Size() is acceptable, and ReadAsync returns
@@ -9329,6 +9561,8 @@ mod tests {
         let stream: IRandomAccessStreamWithContentType = MockStream {
             bytes: vec![0xAB; 128],
             read_fire_after: None,
+            read_fill_override: None,
+            read_complete_status: AsyncStatus::Completed,
         }
         .into();
         let op: IAsyncOperation<IRandomAccessStreamWithContentType> = ReadyStreamOp { stream: stream.clone() }.into();
@@ -9362,6 +9596,8 @@ mod tests {
         let stream: IRandomAccessStreamWithContentType = MockStream {
             bytes: artwork.clone(),
             read_fire_after: Some(FIRE_AFTER),
+            read_fill_override: None,
+            read_complete_status: AsyncStatus::Completed,
         }
         .into();
         let op: IAsyncOperation<IRandomAccessStreamWithContentType> = ReadyStreamOp { stream: stream.clone() }.into();

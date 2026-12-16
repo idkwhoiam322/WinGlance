@@ -170,6 +170,8 @@ pub(crate) struct CoverPrefetch {
 /// A prefetch result carried back to the worker with the identity that asked
 /// for it, so a stale result cannot be mistaken for the current track's.
 pub(crate) struct CoverPrefetchOutcome {
+    /// Monotonic request id owned by the worker slot that spawned this fetch.
+    pub(crate) generation: u64,
     pub(crate) query: CoverQuery,
     pub(crate) song_id: Option<String>,
     pub(crate) result: Result<CoverArt, CoverFailure>,
