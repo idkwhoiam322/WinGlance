@@ -5,8 +5,8 @@ use log::{info, warn};
 use std::path::Path;
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, WIN32_ERROR};
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, REG_BINARY, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyW,
-    RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_BINARY, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
+    RegCreateKeyW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
 };
 use windows::core::PCWSTR;
 
@@ -68,8 +68,28 @@ pub fn apply(enabled: bool) -> Result<()> {
     let run_key = wide(RUN_KEY);
     unsafe {
         let mut key = HKEY::default();
-        if !RegCreateKeyW(HKEY_CURRENT_USER, PCWSTR(run_key.as_ptr()), &mut key).is_ok() {
-            anyhow::bail!("RegCreateKeyW failed for the Run key");
+        if enabled {
+            if RegCreateKeyW(HKEY_CURRENT_USER, PCWSTR(run_key.as_ptr()), &mut key).is_err() {
+                anyhow::bail!("RegCreateKeyW failed for the Run key");
+            }
+        } else {
+            let rc = RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(run_key.as_ptr()),
+                None,
+                KEY_QUERY_VALUE | KEY_SET_VALUE,
+                &mut key,
+            );
+            if rc == ERROR_FILE_NOT_FOUND {
+                // No Run key means no Run entry to remove: disabling must
+                // not create the key just to discover the value is absent.
+                info!("start-on-login state applied: enabled=false");
+                log_startup_approved_drift(false);
+                return Ok(());
+            }
+            if rc != WIN32_ERROR(0) {
+                anyhow::bail!("RegOpenKeyExW failed for the Run key");
+            }
         }
 
         // Note: the ownership check and the write/delete below are not atomic;
@@ -189,6 +209,16 @@ fn log_startup_approved_drift(enabled: bool) {
     }
 }
 
+/// Maximum registry value bytes accepted from the Run key. A hostile same-user
+/// process can create an arbitrarily large value; anything beyond this is
+/// treated as foreign instead of being allocated and read.
+const MAX_RUN_VALUE_BYTES: usize = 32 * 1024;
+
+fn run_value_len_ok(len: u32) -> bool {
+    let len = len as usize;
+    len > 0 && len <= MAX_RUN_VALUE_BYTES && len.is_multiple_of(2)
+}
+
 /// Reads the current value. Only a readable REG_SZ counts as owned-by-someone:
 /// every other outcome (query failure, non-REG_SZ type, undecodable UTF-16) is
 /// `Foreign` so the caller never writes over or deletes a value it could not
@@ -201,6 +231,10 @@ fn read_run_value(key: HKEY, name: &[u16]) -> RunValue {
         return RunValue::Missing;
     }
     if rc != WIN32_ERROR(0) || ty != REG_SZ {
+        return RunValue::Foreign;
+    }
+    if !run_value_len_ok(len) {
+        warn!("the Run entry '{VALUE_NAME}' has an invalid or oversized length ({len} bytes); leaving it untouched");
         return RunValue::Foreign;
     }
     let mut buf = vec![0u8; len as usize];
@@ -265,11 +299,7 @@ fn owned_by(current_exe: &Path, current_exe_name: &str, stored: &str) -> bool {
         return false;
     }
     let stored_path = Path::new(token);
-    if stored_path.is_absolute()
-        && stored_path
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&current_exe.to_string_lossy())
-    {
+    if stored_path.is_absolute() && crate::winutil::paths_equal(stored_path, current_exe) {
         return true;
     }
     // Not our exact path: the marker plus our file name must both be present.
@@ -424,6 +454,30 @@ mod tests {
             exe(),
             "WinGlance.exe",
             r#""C:\Program Files\Other\other.exe" --winglance-autostart"#
+        ));
+    }
+
+    #[test]
+    fn run_value_length_is_capped_and_must_be_even() {
+        assert!(!run_value_len_ok(0));
+        assert!(!run_value_len_ok(1));
+        assert!(!run_value_len_ok(MAX_RUN_VALUE_BYTES as u32 + 1));
+        assert!(run_value_len_ok(2));
+        assert!(run_value_len_ok(MAX_RUN_VALUE_BYTES as u32));
+        assert!(!run_value_len_ok(MAX_RUN_VALUE_BYTES as u32 + 2));
+    }
+
+    #[test]
+    fn path_ownership_uses_canonical_separator_and_case_comparison() {
+        assert!(owned_by(
+            exe(),
+            "WinGlance.exe",
+            r#""C:/Program Files/WinGlance/WinGlance.exe""#
+        ));
+        assert!(owned_by(
+            exe(),
+            "WinGlance.exe",
+            r#""c:/PROGRAM FILES/winglance/WINGLANCE.EXE""#
         ));
     }
 
