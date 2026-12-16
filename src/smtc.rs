@@ -621,9 +621,10 @@ struct ListenerState {
     metrolist_cover_tx: mpsc::Sender<CoverOutcome>,
     metrolist_cover_rx: mpsc::Receiver<CoverOutcome>,
     /// Cover bytes for the queue entry after the current Metrolist track,
-    /// keyed by the YouTube video id. `hydrate_refresh_track` injects by
-    /// display identity; the fallback lookup consumes these bytes after it
-    /// matches the queue entry, so a display-name difference cannot miss.
+    /// keyed by the entry's stable prefetch key (validated video id or
+    /// validated thumbnail URL). `hydrate_refresh_track` injects by display
+    /// identity; the fallback lookup consumes these bytes after it matches
+    /// the queue entry, so a display-name difference cannot miss.
     metrolist_prefetch_cache: HashMap<String, Arc<[u8]>>,
     metrolist_prefetch_order: VecDeque<String>,
     metrolist_prefetch_bytes: usize,
@@ -1882,7 +1883,7 @@ impl ListenerState {
                 let _ = tx.send(CoverPrefetchOutcome {
                     generation,
                     query: thread_query,
-                    song_id: fetch.song_id,
+                    key: fetch.key,
                     result: fetch.result,
                     started_at,
                     state: fetch.state,
@@ -1936,9 +1937,9 @@ impl ListenerState {
             let open_ms = outcome.open.as_millis();
             match outcome.result {
                 Ok(art) => {
-                    let Some(song_id) = outcome.song_id else {
+                    let Some(key) = outcome.key else {
                         debug!(
-                            "metrolist cover prefetch failed | reason=no-song-id | total_ms={total_ms} | title={:?} | artist={:?}",
+                            "metrolist cover prefetch failed | reason=no-cover-key | total_ms={total_ms} | title={:?} | artist={:?}",
                             outcome.query.key.title, outcome.query.key.artist
                         );
                         continue;
@@ -1946,10 +1947,10 @@ impl ListenerState {
                     let via = art.via;
                     let host = art.host;
                     let bytes = art.bytes.len();
-                    self.store_metrolist_prefetch(song_id.clone(), art.bytes);
+                    self.store_metrolist_prefetch(key.clone(), art.bytes);
                     self.metrolist_prefetch_done = Some((outcome.query.key, Instant::now()));
                     debug!(
-                        "metrolist cover prefetch cached | song_id={song_id:?} | via={via} | host={host} | bytes={bytes} | total_ms={total_ms} | state_ms={state_ms} | settle_ms={settle_ms} | http_ms={http_ms} | open_ms={open_ms}"
+                        "metrolist cover prefetch cached | key={key:?} | via={via} | host={host} | bytes={bytes} | total_ms={total_ms} | state_ms={state_ms} | settle_ms={settle_ms} | http_ms={http_ms} | open_ms={open_ms}"
                     );
                 }
                 Err(failure) => match failure.detail {
@@ -5653,7 +5654,7 @@ mod tests {
                     key: key.clone(),
                     duration_secs: Some(180),
                 },
-                song_id: Some("STALE000001".to_owned()),
+                key: Some("STALE000001".to_owned()),
                 result: Ok(crate::metrolist_cover::CoverArt {
                     bytes: Arc::from(&[1u8, 2, 3][..]),
                     via: "thumbnail",
@@ -5687,7 +5688,7 @@ mod tests {
                     key,
                     duration_secs: Some(180),
                 },
-                song_id: Some("CURRENT0001".to_owned()),
+                key: Some("CURRENT0001".to_owned()),
                 result: Ok(crate::metrolist_cover::CoverArt {
                     bytes: Arc::from(&[4u8, 5, 6][..]),
                     via: "thumbnail",
@@ -5713,6 +5714,40 @@ mod tests {
                 .as_ref()
                 .is_some_and(|(done, _)| done.title == "Current")
         );
+        std::mem::forget(state);
+    }
+
+    #[test]
+    fn failed_prefetch_outcome_stores_nothing_and_leaves_retry_open() {
+        let mut state = listener_state_for_exclusion_tests();
+        let key = CoverKey::new(&sid("Metrolist"), "Current", "Artist");
+        state.metrolist_prefetch_generation = 1;
+        state.metrolist_prefetch_in_flight = Some((1, key.clone(), Instant::now()));
+        state
+            .metrolist_prefetch_tx
+            .send(CoverPrefetchOutcome {
+                generation: 1,
+                query: CoverQuery {
+                    key,
+                    duration_secs: Some(180),
+                },
+                key: Some("NEXT0000001".to_owned()),
+                result: Err(crate::metrolist_cover::CoverFailure {
+                    reason: "http-status",
+                    detail: Some("status=404".to_owned()),
+                }),
+                started_at: Instant::now(),
+                state: Duration::ZERO,
+                settle: Duration::ZERO,
+                http: Duration::ZERO,
+                open: Duration::ZERO,
+            })
+            .unwrap();
+        state.drain_metrolist_prefetch();
+
+        assert!(state.metrolist_prefetch_cache.is_empty());
+        assert!(state.metrolist_prefetch_done.is_none());
+        assert!(state.metrolist_prefetch_in_flight.is_none());
         std::mem::forget(state);
     }
 
