@@ -36,10 +36,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, HWND_TOPMOST, IsIconic, IsWindowVisible, LB_ADDSTRING,
     LB_GETCOUNT, LB_GETCURSEL, LB_GETITEMDATA, LB_GETITEMRECT, LB_GETTOPINDEX, LB_SETCURSEL, LB_SETITEMDATA,
     LB_SETITEMHEIGHT, LBS_HASSTRINGS, LBS_NOINTEGRALHEIGHT, LBS_OWNERDRAWFIXED, LoadCursorW, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, ShowWindow, WINDOW_STYLE, WM_APP, WM_COMMAND, WM_CREATE, WM_DESTROY,
-    WM_DPICHANGED, WM_DRAWITEM, WM_GETOBJECT, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY,
-    WM_PAINT, WM_SETFONT, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
-    WS_VSCROLL,
+    SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, ShowWindow, WINDOW_STYLE, WM_APP, WM_CHAR, WM_COMMAND, WM_CREATE,
+    WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_GETOBJECT, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_SIZE, WM_VSCROLL, WS_BORDER, WS_CHILD,
+    WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::BOOL;
 use windows::core::{PCWSTR, PWSTR};
@@ -84,6 +84,9 @@ pub(crate) struct ProcessEntry {
 struct PickerState {
     list: Vec<ProcessEntry>,
     listbox: HWND,
+    /// Top-level picker window, set at WM_NCCREATE; keys the published UIA
+    /// snapshot to this window's lifetime.
+    parent: HWND,
     close_hover: bool,
     last_click_item: Option<usize>,
     last_click_time: Option<Instant>,
@@ -629,6 +632,7 @@ pub(crate) fn open(
         let state = Box::new(PickerState {
             list,
             listbox: HWND::default(),
+            parent: HWND::default(),
             close_hover: false,
             last_click_item: None,
             last_click_time: None,
@@ -786,6 +790,7 @@ pub(crate) fn open(
         let _ = SetFocus(Some(lb));
         let _ = SetCapture(lb);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        publish_picker_accessibility_snapshot(&*state_ptr);
         debug!("process picker opened");
         true
     }
@@ -884,67 +889,138 @@ pub(crate) struct PickerAccessibleRow {
     pub rect: RECT,
 }
 
-/// Live UIA snapshot for the owner-drawn picker. The checkbox state comes from
-/// the same `LB_GETITEMDATA` source of truth used by painting, mouse clicks,
-/// keyboard Space and result collection, so accessibility can never drift from
-/// what the user sees or what gets saved.
-pub(crate) fn picker_accessibility_rows(parent: HWND) -> Vec<PickerAccessibleRow> {
-    let state_ptr = window_state::<PickerState>(parent);
-    if state_ptr.is_null() {
-        return Vec::new();
-    }
-    let state = unsafe { &*state_ptr };
-    if state.listbox.0.is_null() {
-        return Vec::new();
-    }
-    let fixed_status = state.list.first().is_some_and(|entry| entry.pattern.is_empty());
-    state
-        .list
-        .iter()
-        .enumerate()
-        .filter_map(|(index, entry)| {
-            let mut rect = RECT::default();
-            let result = unsafe {
-                send_message(
-                    state.listbox,
-                    LB_GETITEMRECT,
-                    WPARAM(index),
-                    LPARAM(&mut rect as *mut RECT as isize),
-                )
-            };
-            if result.0 < 0 {
-                return None;
-            }
-            let checked = unsafe { send_message(state.listbox, LB_GETITEMDATA, WPARAM(index), LPARAM(0)) }.0 as usize
-                == BST_CHECKED;
-            let toggleable = !(fixed_status && index == 0);
-            let name = if toggleable {
-                entry.display_name.clone()
-            } else {
-                format!("{} (always included)", entry.display_name)
-            };
-            Some(PickerAccessibleRow {
-                index,
-                name,
-                checked,
-                toggleable,
-                rect,
-            })
-        })
-        .collect()
+/// Owned, immutable UIA view of one picker window: rows, selection and root
+/// bounds, built from the live listbox on the UI thread whenever the picker
+/// state or geometry changes. UIA RPC threads read only this snapshot — never
+/// `PickerState` or the listbox via `SendMessage` — so teardown can free the
+/// window state without racing an accessibility query.
+#[derive(Clone)]
+pub(crate) struct PickerAccessibilitySnapshot {
+    rows: Vec<PickerAccessibleRow>,
+    selected_index: Option<usize>,
+    root_rect: RECT,
 }
 
-pub(crate) fn picker_selected_index(parent: HWND) -> Option<usize> {
-    let state_ptr = window_state::<PickerState>(parent);
-    if state_ptr.is_null() {
+impl PickerAccessibilitySnapshot {
+    pub(crate) fn new(rows: Vec<PickerAccessibleRow>, selected_index: Option<usize>, root_rect: RECT) -> Self {
+        Self {
+            rows,
+            selected_index,
+            root_rect,
+        }
+    }
+
+    pub(crate) fn rows(&self) -> &[PickerAccessibleRow] {
+        &self.rows
+    }
+
+    pub(crate) fn selected_index(&self) -> Option<usize> {
+        self.selected_index
+    }
+
+    pub(crate) fn root_rect(&self) -> RECT {
+        self.root_rect
+    }
+}
+
+/// The single open picker's UIA snapshot, keyed by its top-level HWND so a
+/// provider retained from an earlier picker degrades to empty answers instead
+/// of reading a newer picker's rows. The UI thread is the only writer; the
+/// keyed clear on `WM_NCDESTROY` is terminal for that window.
+static PICKER_ACCESSIBILITY_SNAPSHOT: Mutex<Option<(isize, Arc<PickerAccessibilitySnapshot>)>> = Mutex::new(None);
+
+/// Builds the snapshot from the current listbox, matching the exact checkbox
+/// state and geometry painted on screen. Only called on the UI thread.
+fn snapshot_from_state(state: &PickerState) -> PickerAccessibilitySnapshot {
+    let listbox = state.listbox;
+    if listbox.0.is_null() {
+        return PickerAccessibilitySnapshot::new(Vec::new(), None, RECT::default());
+    }
+    let mut root_rect = RECT::default();
+    let _ = unsafe { GetClientRect(listbox, &mut root_rect) };
+    let selected = unsafe { send_message(listbox, LB_GETCURSEL, WPARAM(0), LPARAM(0)) }.0;
+    let selected_index = (selected >= 0).then_some(selected as usize);
+    let fixed_status = state.list.first().is_some_and(|entry| entry.pattern.is_empty());
+    let mut rows = Vec::new();
+    for (index, entry) in state.list.iter().enumerate() {
+        let mut rect = RECT::default();
+        let result = unsafe {
+            send_message(
+                listbox,
+                LB_GETITEMRECT,
+                WPARAM(index),
+                LPARAM(&mut rect as *mut RECT as isize),
+            )
+        };
+        if result.0 < 0 {
+            continue;
+        }
+        let checked =
+            unsafe { send_message(listbox, LB_GETITEMDATA, WPARAM(index), LPARAM(0)) }.0 as usize == BST_CHECKED;
+        let toggleable = !(fixed_status && index == 0);
+        let name = if toggleable {
+            entry.display_name.clone()
+        } else {
+            format!("{} (always included)", entry.display_name)
+        };
+        rows.push(PickerAccessibleRow {
+            index,
+            name,
+            checked,
+            toggleable,
+            rect,
+        });
+    }
+    PickerAccessibilitySnapshot::new(rows, selected_index, root_rect)
+}
+
+/// Publishes one complete snapshot for `parent`, replacing the previous Arc
+/// under the mutex so a reader always observes a coherent row set.
+pub(crate) fn store_picker_accessibility_snapshot(parent: HWND, snapshot: Arc<PickerAccessibilitySnapshot>) {
+    if parent.0.is_null() {
+        return;
+    }
+    *PICKER_ACCESSIBILITY_SNAPSHOT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((parent.0 as isize, snapshot));
+}
+
+/// UI-thread publication point for picker mutations (open, toggle,
+/// selection/scroll, DPI reflow).
+fn publish_picker_accessibility_snapshot(state: &PickerState) {
+    if state.parent.0.is_null() {
+        return;
+    }
+    store_picker_accessibility_snapshot(state.parent, Arc::new(snapshot_from_state(state)));
+}
+
+/// Clears the snapshot only when it belongs to `parent`, so a stale teardown
+/// cannot erase a newer picker's published state.
+pub(crate) fn clear_picker_accessibility_snapshot(parent: HWND) {
+    if parent.0.is_null() {
+        return;
+    }
+    let mut slot = PICKER_ACCESSIBILITY_SNAPSHOT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if slot.as_ref().is_some_and(|(owner, _)| *owner == parent.0 as isize) {
+        *slot = None;
+    }
+}
+
+/// The newest snapshot for `parent`, or `None` before publication and after
+/// teardown. Clones the Arc under the lock so provider methods never hold the
+/// mutex while querying properties.
+pub(crate) fn picker_accessibility_snapshot(parent: HWND) -> Option<Arc<PickerAccessibilitySnapshot>> {
+    if parent.0.is_null() {
         return None;
     }
-    let state = unsafe { &*state_ptr };
-    if state.listbox.0.is_null() {
-        return None;
-    }
-    let selected = unsafe { send_message(state.listbox, LB_GETCURSEL, WPARAM(0), LPARAM(0)) }.0;
-    (selected >= 0).then_some(selected as usize)
+    PICKER_ACCESSIBILITY_SNAPSHOT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .filter(|(owner, _)| *owner == parent.0 as isize)
+        .map(|(_, snapshot)| Arc::clone(snapshot))
 }
 
 fn post_result(hwnd: HWND, cancelled: bool) {
@@ -997,6 +1073,9 @@ fn toggle_picker_row(lb: HWND, state: &mut PickerState, i: usize) {
     // fixed — selecting the row never toggles it.
     let pinned_row = state.list.first().is_some_and(|e| e.pattern.is_empty()) && i == 0;
     if pinned_row {
+        // No checkbox flips, but keep every toggle entry point publishing so
+        // the snapshot invariant does not depend on the caller.
+        publish_picker_accessibility_snapshot(state);
         return;
     }
     let data = unsafe { send_message(lb, LB_GETITEMDATA, WPARAM(i), LPARAM(0)) };
@@ -1035,6 +1114,14 @@ fn toggle_picker_row(lb: HWND, state: &mut PickerState, i: usize) {
         unsafe {
             let _ = invalidate_rect(lb, Some(&item_rect), false);
         }
+    }
+    publish_picker_accessibility_snapshot(state);
+}
+
+fn republish_picker_accessibility_snapshot(parent: HWND) {
+    let state_ptr = window_state::<PickerState>(parent);
+    if !state_ptr.is_null() {
+        publish_picker_accessibility_snapshot(unsafe { &*state_ptr });
     }
 }
 
@@ -1141,7 +1228,9 @@ unsafe fn listbox_proc_body(lb: HWND, message: u32, wparam: WPARAM, lparam: LPAR
                     return LRESULT(0);
                 }
             }
-            unsafe { DefSubclassProc(lb, message, wparam, lparam) }
+            let result = unsafe { DefSubclassProc(lb, message, wparam, lparam) };
+            republish_picker_accessibility_snapshot(parent);
+            result
         }
         WM_KEYDOWN => {
             // The listbox takes keyboard focus when clicked, so Enter/Esc must
@@ -1171,7 +1260,18 @@ unsafe fn listbox_proc_body(lb: HWND, message: u32, wparam: WPARAM, lparam: LPAR
                 }
                 return LRESULT(0);
             }
-            unsafe { DefSubclassProc(lb, message, wparam, lparam) }
+            let result = unsafe { DefSubclassProc(lb, message, wparam, lparam) };
+            // Arrow/Home/End/Page keys move the listbox selection: refresh
+            // the published selection for UIA after the default proc runs.
+            republish_picker_accessibility_snapshot(parent);
+            result
+        }
+        // Scroll, wheel, resize and default click/keyboard paths can move row
+        // rects or selection without going through toggle_picker_row.
+        WM_VSCROLL | WM_MOUSEWHEEL | WM_SIZE | WM_CHAR | WM_LBUTTONDBLCLK => {
+            let result = unsafe { DefSubclassProc(lb, message, wparam, lparam) };
+            republish_picker_accessibility_snapshot(parent);
+            result
         }
         _ => unsafe { DefSubclassProc(lb, message, wparam, lparam) },
     }
@@ -1205,6 +1305,7 @@ unsafe fn picker_proc_body(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
                 // With the guard, an unclaimed box returns to the caller's
                 // failure branch.
                 if !state.is_null() {
+                    (*state).parent = hwnd;
                     set_window_state(hwnd, state);
                     PICKER_STATE_CLAIMED.claim();
                 }
@@ -1223,6 +1324,10 @@ unsafe fn picker_proc_body(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
                     if lparam.0 == 0 {
                         toggle_picker_row(state.listbox, state, index);
                     }
+                    // The initial SetCURSEL above (and a no-op toggle on the
+                    // pinned status row) still moves selection, so publish
+                    // after the whole action.
+                    publish_picker_accessibility_snapshot(state);
                 }
             }
             LRESULT(0)
@@ -1284,6 +1389,7 @@ unsafe fn picker_proc_body(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
                     };
                 }
                 let _ = unsafe { invalidate_rect(hwnd, None, true) };
+                publish_picker_accessibility_snapshot(state);
             }
             LRESULT(0)
         }
@@ -1583,6 +1689,9 @@ unsafe fn picker_proc_body(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
             LRESULT(0)
         }
         WM_NCDESTROY => {
+            // Retained UIA providers must resolve to empty answers the moment
+            // the picker teardown begins, before the state box is freed.
+            clear_picker_accessibility_snapshot(hwnd);
             // Free the heap-allocated PickerState stashed at WM_NCCREATE, and
             // its fixed chrome GDI objects. Every close path
             // (Escape/Enter/click-outside) goes through DestroyWindow; without
@@ -1640,6 +1749,7 @@ mod tests {
         let state_ptr = Box::into_raw(Box::new(PickerState {
             listbox: HWND::default(),
             list: Vec::new(),
+            parent: HWND::default(),
             close_hover: false,
             last_click_item: None,
             last_click_time: None,
