@@ -2641,6 +2641,10 @@ impl MainWindowState {
                 let row_state = track
                     .playback_state
                     .unwrap_or_else(|| self.current.as_ref().map(|c| c.state).unwrap_or(PlaybackState::Playing));
+                // Keep the stored entry truthful for tooltips/detail; the
+                // listbox repaint alone would show the new state while
+                // `entry_detail`/`history_cell_tooltip_line` read the old one.
+                entry.state = row_state;
                 // The cell strings are precomputed at push time; a refresh
                 // replaces the track, so they must be rebuilt with it or the
                 // row would paint the old text.
@@ -9274,6 +9278,40 @@ mod tests {
             genre: None,
             ..TrackInfo::default()
         }
+    }
+
+    #[test]
+    fn metadata_refresh_keeps_stored_state_and_detail_truthful() {
+        let mut state = headless_main_window_state();
+        let mut first = track("Song");
+        first.playback_state = Some(PlaybackState::Playing);
+        state.add_track(first);
+        assert_eq!(state.history.len(), 1);
+        assert_eq!(state.history.entries[0].state, PlaybackState::Playing);
+
+        // Same media refreshes in place with a changed playback state and new
+        // metadata: the stored entry must agree with the cells and the tooltip
+        // detail, not keep the old state while only repainting the row. Genre
+        // is not a `same_media` discriminator, so this is an update rather
+        // than a new-media row.
+        let mut refreshed = track("Song");
+        refreshed.genre = Some("Rock".into());
+        refreshed.playback_state = Some(PlaybackState::Paused);
+        state.add_track(refreshed);
+
+        assert_eq!(state.history.len(), 1, "refresh must not append a duplicate row");
+        let entry = &state.history.entries[0];
+        assert_eq!(entry.state, PlaybackState::Paused);
+        assert_eq!(
+            entry.cells,
+            history_cell_texts(&entry.track, &entry.at_label, PlaybackState::Paused)
+        );
+        assert_eq!(entry.track.genre.as_deref(), Some("Rock"));
+        assert_eq!(entry.cells[7], "Rock");
+        let detail = entry_detail(entry);
+        assert!(detail.lines().next().is_some_and(|line| line.contains("Paused")));
+        assert!(detail.lines().any(|line| line == "Rock"));
+        assert!(detail.lines().any(|line| line == "The Album"));
     }
 
     fn activity(title: &str, artist: &str, state: PlaybackState) -> CurrentActivity {
