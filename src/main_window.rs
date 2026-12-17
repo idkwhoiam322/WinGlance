@@ -53,8 +53,8 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::Controls::{
     DRAWITEMSTRUCT, NMHDR, NMTTDISPINFOW, ODS_SELECTED, SetScrollInfo, ShowScrollBar, TOOLTIPS_CLASSW, TTF_ABSOLUTE,
-    TTF_TRACK, TTM_ADDTOOLW, TTM_SETMAXTIPWIDTH, TTM_TRACKACTIVATE, TTM_TRACKPOSITION, TTN_GETDISPINFOW, TTS_ALWAYSTIP,
-    TTS_NOPREFIX, WM_MOUSELEAVE,
+    TTF_TRACK, TTM_ADDTOOLW, TTM_GETBUBBLESIZE, TTM_SETMAXTIPWIDTH, TTM_TRACKACTIVATE, TTM_TRACKPOSITION,
+    TTN_GETDISPINFOW, TTS_ALWAYSTIP, TTS_NOPREFIX, WM_MOUSELEAVE,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -186,6 +186,54 @@ const TRACK_TOOL_FLAGS: u32 = TTF_TRACK.0 | TTF_ABSOLUTE.0;
 /// `(hwnd, u_id)` stays unambiguous within the one shared tooltip control.
 const NOW_PLAYING_TOOL_ID: usize = usize::MAX;
 
+/// Maximum tooltip width configured on the shared tooltip control.
+const TOOLTIP_MAX_TIP_WIDTH: i32 = 600;
+/// Gap kept between a clamped tooltip and its monitor work-area edges.
+const TOOLTIP_EDGE_MARGIN: i32 = 8;
+/// Offsets placing the tooltip below-right of the cursor before clamping.
+const TOOLTIP_CURSOR_OFFSET_X: i32 = 12;
+const TOOLTIP_CURSOR_OFFSET_Y: i32 = 20;
+
+/// Clamps a tooltip's top-left corner into a monitor work area, keeping an
+/// 8 px margin on every edge where the tooltip fits.
+fn clamp_tooltip_origin(cursor: POINT, width: i32, height: i32, work: RECT) -> POINT {
+    POINT {
+        x: (cursor.x + TOOLTIP_CURSOR_OFFSET_X)
+            .min(work.right - width - TOOLTIP_EDGE_MARGIN)
+            .max(work.left + TOOLTIP_EDGE_MARGIN),
+        y: (cursor.y + TOOLTIP_CURSOR_OFFSET_Y)
+            .min(work.bottom - height - TOOLTIP_EDGE_MARGIN)
+            .max(work.top + TOOLTIP_EDGE_MARGIN),
+    }
+}
+
+/// Conservative fallback dimensions for a tooltip when the control cannot
+/// report its real bubble size. Explicit newlines start new lines and long
+/// lines wrap at the control's configured max tip width; glyph width, line
+/// height and padding scale with DPI so the estimate does not under-report at
+/// 150%/200%.
+fn estimate_tooltip_size(text: &str, scale: f32) -> (i32, i32) {
+    let scale = scale.max(1.0);
+    let char_w = ((7.0 * scale).round() as i32).max(1);
+    let line_h = ((18.0 * scale).round() as i32).max(1);
+    let pad_x = ((16.0 * scale).round() as i32).max(0);
+    let pad_y = ((12.0 * scale).round() as i32).max(0);
+    let min_width = (60.0 * scale).round() as i32;
+    let chars_per_line = ((TOOLTIP_MAX_TIP_WIDTH - pad_x).max(char_w) / char_w).max(1) as usize;
+    let mut lines = 0usize;
+    let mut widest_chars = 0usize;
+    for line in text.split('\n') {
+        let chars = line.chars().count();
+        lines += chars.div_ceil(chars_per_line).max(1);
+        widest_chars = widest_chars.max(chars.min(chars_per_line));
+    }
+    let width = ((widest_chars as i32) * char_w + pad_x)
+        .max(min_width)
+        .min(TOOLTIP_MAX_TIP_WIDTH);
+    let height = (lines as i32) * line_h + pad_y;
+    (width.max(1), height.max(1))
+}
+
 /// Native TOOLINFOW layout (64-bit), for TTM_ADDTOOLW via SendMessageW.
 #[repr(C)]
 struct ToolInfo {
@@ -311,6 +359,29 @@ const LIST_GAP: f32 = 8.0;
 const BOTTOM_GAP: f32 = 16.0;
 const SIDEBAR_W: f32 = 80.0;
 
+/// The Activity Position row's client-coordinate rectangle. Paint, hover and
+/// click all derive from this one helper so DPI rounding cannot make the
+/// clickable/hoverable band disagree with what is drawn.
+fn activity_position_rect(content_left: i32, client_w: i32, scale: f32, pad: i32) -> RECT {
+    let art = (ART_SIZE * scale).round() as i32;
+    let art_y = (ART_Y * scale) as i32;
+    let sep_y = art_y + art + (SEP_GAP * scale) as i32;
+    let hist_bottom = sep_y + ((HIST_GAP + HIST_H) * scale) as i32;
+    let pos_y = hist_bottom + (4.0 * scale) as i32;
+    RECT {
+        left: content_left + pad,
+        top: pos_y,
+        right: client_w - pad,
+        bottom: pos_y + (16.0 * scale) as i32,
+    }
+}
+
+/// Shared hit-test for the Activity Position row so hover and click accept
+/// exactly the same pixels (right/bottom edge conventions included).
+fn activity_position_hit(rect: &RECT, x: i32, y: i32) -> bool {
+    x >= rect.left && x < rect.right && y >= rect.top && y <= rect.bottom
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Pane {
     Activity,
@@ -371,7 +442,7 @@ impl SaveFailKind {
 }
 
 /// Settings rows: section headers with label-left / control-right card rows.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum SettingId {
     Notifications,
     Duration,
@@ -451,6 +522,7 @@ struct SettingsLayoutKey {
 /// handler activates a control by posting a synthetic `WM_LBUTTONDOWN` there,
 /// so it reuses the existing mouse click path verbatim. The list order
 /// (top-to-bottom, left-to-right within a row) is what Tab/arrows walk.
+#[derive(Clone, Copy)]
 struct SettingsFocus {
     row_index: usize,
     sub: SettingSub,
@@ -1829,7 +1901,12 @@ impl MainWindowState {
         self.tooltip_ctrl = created.unwrap_or_default();
         if !self.tooltip_ctrl.0.is_null() {
             unsafe {
-                let _ = send_message(self.tooltip_ctrl, TTM_SETMAXTIPWIDTH, WPARAM(0), LPARAM(600));
+                let _ = send_message(
+                    self.tooltip_ctrl,
+                    TTM_SETMAXTIPWIDTH,
+                    WPARAM(0),
+                    LPARAM(TOOLTIP_MAX_TIP_WIDTH as isize),
+                );
             }
             self.sync_tooltips();
         }
@@ -2069,32 +2146,6 @@ impl MainWindowState {
             // control shows exactly this string, no TTN_GETDISPINFO
             // round-trip that could answer for a different tool.
             let text_ptr = MainWindowState::tooltip_text_buffer(&mut self.tooltip_text, text);
-            // Position below-right of the cursor, clamped to the nearest
-            // monitor's work area (TTF_ABSOLUTE coordinates are screen
-            // coordinates; the control does no clamping of its own).
-            let width = 320i32.max((text.len().min(120) as i32) * 6);
-            let height = 60i32;
-            let monitor = MonitorFromPoint(cursor_screen, MONITOR_DEFAULTTONEAREST);
-            let mut info = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            let clamped = if GetMonitorInfoW(monitor, &mut info).as_bool() {
-                let work = info.rcWork;
-                RECT {
-                    left: (cursor_screen.x + 12).min(work.right - width - 8).max(work.left + 8),
-                    top: (cursor_screen.y + 20).min(work.bottom - height - 8).max(work.top + 8),
-                    right: 0,
-                    bottom: 0,
-                }
-            } else {
-                RECT {
-                    left: cursor_screen.x + 12,
-                    top: cursor_screen.y + 20,
-                    right: 0,
-                    bottom: 0,
-                }
-            };
             // Activate (first show) or re-texture (already showing) the track
             // for our tool. The TOOLINFO must match the registered one on
             // (hwnd, u_id) AND flags; a mismatch silently fails to display.
@@ -2117,7 +2168,43 @@ impl MainWindowState {
             );
             self.tooltip_shown = true;
 
-            let packed = pack_signed_point_lparam(clamped.left, clamped.top);
+            // Ask the activated control for its real bubble size so edge
+            // clamping accounts for wrapped/multi-line text. Low word is the
+            // width, high word the height; zero means the control could not
+            // report it and the tested estimator stands in.
+            let measured = send_message(
+                self.tooltip_ctrl,
+                TTM_GETBUBBLESIZE,
+                WPARAM(0),
+                LPARAM(&mut tool as *mut _ as isize),
+            );
+            let packed_size = measured.0 as u32;
+            let measured_w = (packed_size & 0xFFFF) as i32;
+            let measured_h = ((packed_size >> 16) & 0xFFFF) as i32;
+            let (width, height) = if measured_w > 0 && measured_h > 0 {
+                (measured_w, measured_h)
+            } else {
+                let scale = GetDpiForWindow(self.hwnd).max(96) as f32 / 96.0;
+                estimate_tooltip_size(text, scale)
+            };
+
+            // Position below-right of the cursor, clamped to the nearest
+            // monitor's work area (TTF_ABSOLUTE coordinates are screen
+            // coordinates; the control does no clamping of its own).
+            let monitor = MonitorFromPoint(cursor_screen, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let origin = if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                clamp_tooltip_origin(cursor_screen, width, height, info.rcWork)
+            } else {
+                POINT {
+                    x: cursor_screen.x + TOOLTIP_CURSOR_OFFSET_X,
+                    y: cursor_screen.y + TOOLTIP_CURSOR_OFFSET_Y,
+                }
+            };
+            let packed = pack_signed_point_lparam(origin.x, origin.y);
             let _ = send_message(self.tooltip_ctrl, TTM_TRACKPOSITION, WPARAM(0), LPARAM(packed));
         }
     }
@@ -2641,6 +2728,10 @@ impl MainWindowState {
                 let row_state = track
                     .playback_state
                     .unwrap_or_else(|| self.current.as_ref().map(|c| c.state).unwrap_or(PlaybackState::Playing));
+                // Keep the stored entry truthful for tooltips/detail; the
+                // listbox repaint alone would show the new state while
+                // `entry_detail`/`history_cell_tooltip_line` read the old one.
+                entry.state = row_state;
                 // The cell strings are precomputed at push time; a refresh
                 // replaces the track, so they must be rebuilt with it or the
                 // row would paint the old text.
@@ -3052,14 +3143,8 @@ impl MainWindowState {
             false,
         );
 
-        let pos_y = history_rect.bottom + (4.0 * scale) as i32;
+        let mut pos_rect = activity_position_rect(content_left, client_w, scale, pad);
         let pos_label = format!("Position: {}", position_label(&self.cfg()));
-        let mut pos_rect = RECT {
-            left: content_left + pad,
-            top: pos_y,
-            right: client_w - pad,
-            bottom: pos_y + (16.0 * scale) as i32,
-        };
         let pos_color = if self.position_hover {
             [0x99, 0x99, 0x99, 0xFF]
         } else {
@@ -4429,28 +4514,46 @@ impl MainWindowState {
         out
     }
 
-    /// Moves the keyboard focus cursor onto `targets[idx]` and repaints the rows
-    /// that changed. The cursor reuses `settings_hover`, so the existing hover
-    /// highlight doubles as the focus ring — no separate paint path.
-    fn focus_settings_target(&mut self, targets: &[SettingsFocus], idx: usize, client_w: i32) {
-        let t = &targets[idx];
-        let new_hover = Some((t.row_index, t.sub));
+    /// Moves keyboard focus to one Settings control and keeps it on screen.
+    /// `target_cy` must be in client coordinates (already offset by the
+    /// current scroll), matching `settings_focus_targets`; recentering uses
+    /// the same delta math as manual keyboard navigation so focus never jumps
+    /// to a stale document position.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_settings_focus(
+        &mut self,
+        hwnd: HWND,
+        client_w: i32,
+        client_h: i32,
+        scale: f32,
+        row_index: usize,
+        sub: SettingSub,
+        target_cy: i32,
+    ) {
+        let new_hover = Some((row_index, sub));
         if new_hover != self.settings_hover {
             let old = self.settings_hover;
             self.settings_hover = new_hover;
             self.invalidate_hover_rows(client_w, old, new_hover);
         }
-        // Keep the focused control on screen: when it would fall outside the
-        // visible band, recenter it in the viewport. The scroll change repaints
-        // and keeps the native scrollbar in sync.
-        let (_, client_h) = client_size(self.hwnd);
-        let scale = unsafe { GetDpiForWindow(self.hwnd).max(96) } as f32 / 96.0;
         let row_h = (34.0 * scale) as i32;
-        let new_scroll = settings_focus_scroll_y(self.settings_scroll_y, t.cy, client_h, row_h);
+        let new_scroll = settings_focus_scroll_y(self.settings_scroll_y, target_cy, client_h, row_h);
         if new_scroll != self.settings_scroll_y {
             self.set_settings_scroll(new_scroll, client_w, client_h);
         }
-        raise_settings_focus_event(self.hwnd, new_hover);
+        raise_settings_focus_event(hwnd, new_hover);
+    }
+
+    /// Moves the keyboard focus cursor onto `targets[idx]` and repaints the rows
+    /// that changed. The cursor reuses `settings_hover`, so the existing hover
+    /// highlight doubles as the focus ring — no separate paint path.
+    fn focus_settings_target(&mut self, targets: &[SettingsFocus], idx: usize, client_w: i32) {
+        let Some(t) = targets.get(idx).copied() else {
+            return;
+        };
+        let (_, client_h) = client_size(self.hwnd);
+        let scale = unsafe { GetDpiForWindow(self.hwnd).max(96) } as f32 / 96.0;
+        self.apply_settings_focus(self.hwnd, client_w, client_h, scale, t.row_index, t.sub, t.cy);
     }
 
     /// Clamps the live Settings scroll offset to the reachable range, repaints
@@ -5671,6 +5774,42 @@ fn show_tray_note(hwnd: HWND, title: &str, text: &str, flags: NOTIFY_ICON_INFOTI
     }
 }
 
+/// Pure mapping from a tray-menu command id to the same Settings row/action
+/// the pane click path executes, so tray-originated changes run the shared
+/// validation, repaint and UIA notification tail. Open and Quit are tray-only
+/// commands and map to None; the menu handler keeps them separate.
+fn tray_setting_action(command: usize, display_count: usize) -> Option<(SettingId, SettingAction)> {
+    match command {
+        MENU_PREVIEW_NOTIFY_ID => Some((SettingId::ShowSample, SettingAction::ShowSample)),
+        MENU_NOTIFY_ID => Some((SettingId::Notifications, SettingAction::ToggleNotifications)),
+        MENU_AUTOSTART_ID => Some((SettingId::StartOnLogin, SettingAction::ToggleStartOnLogin)),
+        MENU_CLOSE_TRAY_ID => Some((SettingId::CloseToTray, SettingAction::ToggleCloseToTray)),
+        MENU_DURATION_2S => Some((SettingId::Duration, SettingAction::SetDuration(2000))),
+        MENU_DURATION_3S => Some((SettingId::Duration, SettingAction::SetDuration(3000))),
+        MENU_DURATION_5S => Some((SettingId::Duration, SettingAction::SetDuration(5000))),
+        MENU_DURATION_10S => Some((SettingId::Duration, SettingAction::SetDuration(10000))),
+        MENU_DURATION_CUSTOM => Some((SettingId::Duration, SettingAction::CustomDuration)),
+        MENU_MONITOR_ACTIVE => Some((SettingId::Monitor, SettingAction::SetMonitor(MonitorMode::ActiveWindow))),
+        MENU_MONITOR_PRIMARY => Some((SettingId::Monitor, SettingAction::SetMonitor(MonitorMode::Primary))),
+        MENU_LAYOUT_EXPANDED => Some((SettingId::Layout, SettingAction::SetLayout(LayoutMode::Expanded))),
+        MENU_LAYOUT_COMPACT => Some((SettingId::Layout, SettingAction::SetLayout(LayoutMode::Compact))),
+        MENU_LAYOUT_AUTO => Some((SettingId::Layout, SettingAction::SetLayout(LayoutMode::Auto))),
+        MENU_LAYOUT_PERSISTENT_COMPACT => Some((
+            SettingId::Layout,
+            SettingAction::SetLayout(LayoutMode::PersistentCompact),
+        )),
+        _ if command >= MENU_MONITOR_DISPLAY_BASE
+            && command < MENU_MONITOR_DISPLAY_BASE.saturating_add(display_count) =>
+        {
+            Some((
+                SettingId::Monitor,
+                SettingAction::SetMonitor(MonitorMode::Index((command - MENU_MONITOR_DISPLAY_BASE) as u32)),
+            ))
+        }
+        _ => None,
+    }
+}
+
 fn show_tray_menu(hwnd: HWND) {
     debug!("tray menu opened");
     // Modal-borrow discipline: the menu is built from an immutable read whose borrow
@@ -5936,40 +6075,10 @@ fn show_tray_menu(hwnd: HWND) {
                 let _ = DestroyMenu(menu);
                 return;
             }
-            let state = &mut *live_ptr;
             match command {
-                MENU_OPEN_ID => state.show_window(),
-                // Show the pill now with the current track (or the sample
-                // when nothing has played this session), dismissing after
-                // the configured duration — the same path the settings
-                // "Preview the notification" button uses.
-                MENU_PREVIEW_NOTIFY_ID => show_sample(state.overlay_hwnd),
-                MENU_NOTIFY_ID => {
-                    let new_value = !state.cfg().behavior.notifications_enabled;
-                    // Flip the overlay first; persist only when the toggle
-                    // reaches it, so the config and the pill can never desync.
-                    if post_message(state.overlay_hwnd, TOGGLE_MSG, WPARAM(0), LPARAM(0)).is_err() {
-                        error!("posting the notifications toggle to the overlay failed");
-                    } else {
-                        state.mutate_config(|cfg| cfg.behavior.notifications_enabled = new_value);
-                        push_control(
-                            &state.control_mailbox,
-                            &state.control_tx,
-                            ControlCommand::SetNotificationsEnabled(new_value),
-                        );
-                    }
-                }
-                MENU_AUTOSTART_ID => {
-                    let new_value = !state.cfg().behavior.start_on_login;
-                    state.toggle_autostart(new_value);
-                }
-                MENU_CLOSE_TRAY_ID => {
-                    let new_value = !state.cfg().behavior.close_to_tray;
-                    state.mutate_config(|cfg| cfg.behavior.close_to_tray = new_value);
-                    info!(
-                        "close to tray {} (tray menu)",
-                        if new_value { "enabled" } else { "disabled" }
-                    );
+                MENU_OPEN_ID => {
+                    let state = &mut *live_ptr;
+                    state.show_window();
                 }
                 MENU_QUIT_ID => {
                     info!("quit requested from the tray menu");
@@ -5982,63 +6091,26 @@ fn show_tray_menu(hwnd: HWND) {
                     crate::duration_dialog::close_if_open();
                     let _ = DestroyWindow(hwnd);
                 }
-                MENU_DURATION_2S => {
-                    state.mutate_config(|cfg| cfg.overlay.duration_ms = 2000);
-                    state.push_effective_duration();
-                }
-                MENU_DURATION_3S => {
-                    state.mutate_config(|cfg| cfg.overlay.duration_ms = 3000);
-                    state.push_effective_duration();
-                }
-                MENU_DURATION_5S => {
-                    state.mutate_config(|cfg| cfg.overlay.duration_ms = 5000);
-                    state.push_effective_duration();
-                }
-                MENU_DURATION_10S => {
-                    state.mutate_config(|cfg| cfg.overlay.duration_ms = 10000);
-                    state.push_effective_duration();
-                }
-                // Custom duration opens a modal dialog so an arbitrary value
-                // can be entered; the change is applied the same way as the
-                // presets, via the overlay message. The dialog runs its own
-                // modal loop, so this frame's re-fetched borrow must not be
-                // live across it either: capture what it needs, run the
-                // dialog, then fetch once more to apply.
-                MENU_DURATION_CUSTOM => {
-                    let current_ms = state.cfg().overlay.duration_ms;
-                    let chosen = crate::duration_dialog::show_duration_dialog(hwnd, current_ms);
-                    let state_ptr = window_state::<MainWindowState>(hwnd);
-                    if !state_ptr.is_null() {
-                        let state = &mut *state_ptr;
-                        if let Some(duration) = chosen {
-                            state.mutate_config(|cfg| cfg.overlay.duration_ms = duration);
-                            state.push_effective_duration();
-                            info!("custom overlay duration set to {duration} ms");
+                _ => {
+                    if let Some((id, action)) = tray_setting_action(command, displays.len()) {
+                        // Route through the Settings executor so tray toggles
+                        // and choices raise the same UIA events and invalidate
+                        // the same controls as a click in the pane. Only the
+                        // menu dismissal below stays tray-specific. Resolve
+                        // the row through a short shared borrow: the executor
+                        // re-fetches the state and may run a modal dialog.
+                        let row = settings_row_bounds(&*live_ptr, hwnd, id);
+                        if let Some((row_index, rect)) = row {
+                            let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+                            perform_setting_action(hwnd, id, row_index, &rect, action, scale);
+                        } else {
+                            warn!(
+                                "tray setting action {} skipped: its Settings row is not laid out",
+                                setting_label(id)
+                            );
                         }
                     }
                 }
-                MENU_MONITOR_ACTIVE => state.apply_monitor(MonitorMode::ActiveWindow),
-                MENU_MONITOR_PRIMARY => state.apply_monitor(MonitorMode::Primary),
-                _ if command >= MENU_MONITOR_DISPLAY_BASE && command < MENU_MONITOR_DISPLAY_BASE + displays.len() => {
-                    state.apply_monitor(MonitorMode::Index((command - MENU_MONITOR_DISPLAY_BASE) as u32));
-                }
-                MENU_LAYOUT_EXPANDED => {
-                    state.mutate_config(|cfg| cfg.overlay.layout = LayoutMode::Expanded);
-                    set_layout(state.overlay_hwnd, LayoutMode::Expanded);
-                }
-                MENU_LAYOUT_COMPACT => {
-                    state.mutate_config(|cfg| cfg.overlay.layout = LayoutMode::Compact);
-                    set_layout(state.overlay_hwnd, LayoutMode::Compact);
-                }
-                MENU_LAYOUT_AUTO => {
-                    state.mutate_config(|cfg| cfg.overlay.layout = LayoutMode::Auto);
-                    set_layout(state.overlay_hwnd, LayoutMode::Auto);
-                }
-                MENU_LAYOUT_PERSISTENT_COMPACT => {
-                    state.mutate_config(|cfg| cfg.overlay.layout = LayoutMode::PersistentCompact);
-                    set_layout(state.overlay_hwnd, LayoutMode::PersistentCompact);
-                }
-                _ => {}
             }
         }
         // After the modal menu loop, flush the queue with a no-op message so
@@ -6092,7 +6164,7 @@ fn setting_sub_click_point(id: SettingId, sub: SettingSub, rect: &RECT, scale: f
 /// Semantic action produced by the pure Settings hit-test. Geometry is
 /// resolved before any config/Win32 work begins, so the executor below is a
 /// narrow impure shell rather than a second hit-test state machine.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum SettingAction {
     ToggleNotifications,
     ToggleStartOnLogin,
@@ -6122,6 +6194,7 @@ enum SettingAction {
     AdjustPosition,
     ShowSample,
     CycleMonitor,
+    SetMonitor(MonitorMode),
     OpenLogs,
     CopyLogs,
     OpenConfig,
@@ -6592,6 +6665,10 @@ fn perform_setting_action(hwnd: HWND, id: SettingId, row_index: usize, rect: &RE
             let displays = enumerate_displays_cached();
             let next = next_monitor_mode(state.cfg().overlay.monitor, displays.len());
             state.apply_monitor(next);
+            state.invalidate();
+        }
+        SettingAction::SetMonitor(mode) => {
+            state.apply_monitor(mode);
             state.invalidate();
         }
         SettingAction::OpenLogs => {
@@ -7226,19 +7303,10 @@ unsafe fn enter_settings_from_keyboard(hwnd: HWND, state: &mut MainWindowState, 
     state.apply_pane();
     crate::accessibility::raise_settings_structure_changed(hwnd, None);
     let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
-    let (client_w, _) = client_size(hwnd);
+    let (client_w, client_h) = client_size(hwnd);
     let sidebar_w = (SIDEBAR_W * scale).round() as i32;
     let pad = (PAD * scale) as i32;
-    let targets = state.settings_focus_targets(sidebar_w, client_w, pad, scale);
-    if let Some(first) = targets.first() {
-        let new_hover = Some((first.row_index, first.sub));
-        let old = state.settings_hover;
-        state.settings_hover = new_hover;
-        state.invalidate_hover_rows(client_w, old, new_hover);
-        raise_settings_focus_event(hwnd, new_hover);
-    }
-    let (client_w, client_h) = client_size(hwnd);
-    state.sync_settings_scroll(client_w, client_h);
+    focus_first_settings_target(hwnd, state, sidebar_w, client_w, client_h, pad, scale);
     state.invalidate();
 }
 
@@ -7341,7 +7409,7 @@ unsafe fn dispatch_primary_click_message(
         return LRESULT(0);
     }
     if state.active_pane == Pane::Activity {
-        handle_activity_position_click(hwnd, state, y, scale);
+        handle_activity_position_click(hwnd, state, x, y, (sidebar_w, client_w, pad, scale));
     } else if state.active_pane == Pane::Settings {
         handle_settings_content_click(hwnd, state, x, y, (sidebar_w, client_w, pad, scale));
     }
@@ -7366,6 +7434,7 @@ fn handle_sidebar_click(
     } else {
         None
     };
+    let (_, client_h) = client_size(hwnd);
     if y >= item0_y && y < item0_y + item_h {
         state.active_pane = Pane::Activity;
     } else if y >= item1_y && y < item1_y + item_h {
@@ -7378,7 +7447,7 @@ fn handle_sidebar_click(
         );
         debug!("switched to the {:?} pane", state.active_pane);
         if state.active_pane == Pane::Settings {
-            focus_first_settings_target(hwnd, state, sidebar_w, client_w, pad, scale);
+            focus_first_settings_target(hwnd, state, sidebar_w, client_w, client_h, pad, scale);
         }
         if state.active_pane == Pane::Activity {
             let old = state.settings_hover;
@@ -7399,23 +7468,21 @@ fn focus_first_settings_target(
     state: &mut MainWindowState,
     sidebar_w: i32,
     client_w: i32,
+    client_h: i32,
     pad: i32,
     scale: f32,
 ) {
+    state.sync_settings_scroll(client_w, client_h);
     let targets = state.settings_focus_targets(sidebar_w, client_w, pad, scale);
-    if let Some(first) = targets.first() {
-        let new_hover = Some((first.row_index, first.sub));
-        let old = state.settings_hover;
-        state.settings_hover = new_hover;
-        state.invalidate_hover_rows(client_w, old, new_hover);
-        raise_settings_focus_event(hwnd, new_hover);
+    if let Some(first) = targets.first().copied() {
+        state.apply_settings_focus(hwnd, client_w, client_h, scale, first.row_index, first.sub, first.cy);
     }
 }
 
-fn handle_activity_position_click(hwnd: HWND, state: &mut MainWindowState, y: i32, scale: f32) {
-    let pos_y = ((ART_Y + ART_SIZE + SEP_GAP + HIST_GAP + HIST_H) * scale).round() as i32 + (4.0 * scale) as i32;
-    let pos_bottom = pos_y + (16.0 * scale) as i32;
-    if y >= pos_y && y <= pos_bottom {
+fn handle_activity_position_click(hwnd: HWND, state: &MainWindowState, x: i32, y: i32, geometry: (i32, i32, i32, f32)) {
+    let (sidebar_w, client_w, pad, scale) = geometry;
+    let pos_rect = activity_position_rect(sidebar_w, client_w, scale, pad);
+    if activity_position_hit(&pos_rect, x, y) {
         let _ = crate::positioner::open(hwnd, state.overlay_hwnd);
     }
 }
@@ -7558,21 +7625,10 @@ unsafe fn update_activity_position_hover(hwnd: HWND, state: &mut MainWindowState
     let sidebar_w = (SIDEBAR_W * scale).round() as i32;
     let pad = (PAD * scale) as i32;
     let (client_w, _) = client_size(hwnd);
-    let art = (ART_SIZE * scale).round() as i32;
-    let art_y = (ART_Y * scale) as i32;
-    let sep_y = art_y + art + (SEP_GAP * scale) as i32;
-    let hist_bottom = sep_y + ((HIST_GAP + HIST_H) * scale) as i32;
-    let pos_y = hist_bottom + (4.0 * scale) as i32;
-    let pos_bottom = pos_y + (16.0 * scale) as i32;
-    let over = x >= sidebar_w + pad && x < client_w - pad && y >= pos_y && y <= pos_bottom;
+    let pos_rect = activity_position_rect(sidebar_w, client_w, scale, pad);
+    let over = activity_position_hit(&pos_rect, x, y);
     if over != state.position_hover {
         state.position_hover = over;
-        let pos_rect = RECT {
-            left: sidebar_w + pad,
-            top: pos_y,
-            right: client_w - pad,
-            bottom: pos_bottom,
-        };
         state.invalidate_rect(&pos_rect);
     }
     track_main_mouse_leave(hwnd);
@@ -8528,7 +8584,7 @@ fn settings_children_from(state: &MainWindowState, hwnd: HWND) -> Vec<crate::acc
 /// layout, or None when the row is not laid out. Used to raise name-changed
 /// events from the async picker-result paths, where the click-time row is
 /// no longer in scope.
-fn settings_row_index(state: &MainWindowState, hwnd: HWND, id: SettingId) -> Option<usize> {
+fn settings_row_bounds(state: &MainWindowState, hwnd: HWND, id: SettingId) -> Option<(usize, RECT)> {
     let scale = unsafe { GetDpiForWindow(hwnd).max(96) } as f32 / 96.0;
     let (client_w, _) = client_size(hwnd);
     let sidebar_w = (SIDEBAR_W * scale).round() as i32;
@@ -8538,14 +8594,18 @@ fn settings_row_index(state: &MainWindowState, hwnd: HWND, id: SettingId) -> Opt
         .settings_items(sidebar_w, client_w, pad, scale, state.settings_scroll_y)
         .items
     {
-        if let SettingsItem::Row { id: item_id, .. } = item {
+        if let SettingsItem::Row { id: item_id, rect } = item {
             if *item_id == id {
-                return Some(row_index);
+                return Some((row_index, *rect));
             }
             row_index += 1;
         }
     }
     None
+}
+
+fn settings_row_index(state: &MainWindowState, hwnd: HWND, id: SettingId) -> Option<usize> {
+    settings_row_bounds(state, hwnd, id).map(|(row_index, _)| row_index)
 }
 
 /// Raises the UIA focus-changed event for the Settings control the keyboard
@@ -8680,34 +8740,27 @@ fn focus_setting_at_body(hwnd: HWND, row_index: usize, sub: SettingSub) {
         return;
     }
     let state = unsafe { &mut *state };
-    let new_hover = Some((row_index, sub));
-    if new_hover == state.settings_hover {
-        return;
-    }
-    let old = state.settings_hover;
     let (client_w, client_h) = client_size(hwnd);
     let scale = unsafe { GetDpiForWindow(hwnd).max(96) } as f32 / 96.0;
     let sidebar_w = (SIDEBAR_W * scale).round() as i32;
     let pad = (PAD * scale) as i32;
+    // Clamp the live scroll offset before deriving targets, so a stale offset
+    // after a pane/resize change cannot make validation or recentering use
+    // coordinates from outside the reachable document range.
+    state.sync_settings_scroll(client_w, client_h);
     // Commit hover only when the pair exists in the live layout: a stale
     // provider snapshot (taken before a settings change removed the row) or
     // a crafted message must not leave hover pointing at a control that does
     // not exist. Mirrors the strict validation on the activate path.
     let targets = state.settings_focus_targets(sidebar_w, client_w, pad, scale);
-    let Some(target) = targets.iter().find(|t| t.row_index == row_index && t.sub == sub) else {
+    let Some(target) = targets
+        .iter()
+        .find(|t| t.row_index == row_index && t.sub == sub)
+        .copied()
+    else {
         return;
     };
-    state.settings_hover = new_hover;
-    // Recenter the focused control if it would fall outside the visible band
-    // (mirrors `focus_settings_target`).
-    let row_h = (34.0 * scale) as i32;
-    if target.cy < state.settings_scroll_y + row_h / 2 || target.cy > state.settings_scroll_y + client_h - row_h / 2 {
-        state.settings_scroll_y = target.cy - client_h / 2;
-        state.sync_settings_scroll(client_w, client_h);
-    }
-    state.invalidate_hover_rows(client_w, old, new_hover);
-    state.invalidate();
-    raise_settings_focus_event(hwnd, new_hover);
+    state.apply_settings_focus(hwnd, client_w, client_h, scale, target.row_index, target.sub, target.cy);
 }
 
 #[cfg(test)]
@@ -8746,6 +8799,79 @@ mod tests {
                 "fixed tray id {id} intrudes into the display-entry range starting at {MENU_MONITOR_DISPLAY_BASE}"
             );
         }
+    }
+
+    #[test]
+    fn tray_setting_commands_map_to_shared_settings_actions() {
+        // Every tray command that changes a setting must resolve to the same
+        // SettingId/SettingAction that the Settings pane dispatches, so the
+        // tray handler can reuse perform_setting_action's validation and UIA
+        // notification tail. Open and Quit stay tray-only commands.
+        assert_eq!(tray_setting_action(MENU_OPEN_ID, 4), None);
+        assert_eq!(tray_setting_action(MENU_QUIT_ID, 4), None);
+        assert_eq!(
+            tray_setting_action(MENU_PREVIEW_NOTIFY_ID, 4),
+            Some((SettingId::ShowSample, SettingAction::ShowSample))
+        );
+        assert_eq!(
+            tray_setting_action(MENU_NOTIFY_ID, 4),
+            Some((SettingId::Notifications, SettingAction::ToggleNotifications))
+        );
+        assert_eq!(
+            tray_setting_action(MENU_AUTOSTART_ID, 4),
+            Some((SettingId::StartOnLogin, SettingAction::ToggleStartOnLogin))
+        );
+        assert_eq!(
+            tray_setting_action(MENU_CLOSE_TRAY_ID, 4),
+            Some((SettingId::CloseToTray, SettingAction::ToggleCloseToTray))
+        );
+        for (command, expected) in [
+            (MENU_DURATION_2S, 2000),
+            (MENU_DURATION_3S, 3000),
+            (MENU_DURATION_5S, 5000),
+            (MENU_DURATION_10S, 10000),
+        ] {
+            assert_eq!(
+                tray_setting_action(command, 4),
+                Some((SettingId::Duration, SettingAction::SetDuration(expected)))
+            );
+        }
+        assert_eq!(
+            tray_setting_action(MENU_DURATION_CUSTOM, 4),
+            Some((SettingId::Duration, SettingAction::CustomDuration))
+        );
+        assert_eq!(
+            tray_setting_action(MENU_MONITOR_ACTIVE, 4),
+            Some((SettingId::Monitor, SettingAction::SetMonitor(MonitorMode::ActiveWindow)))
+        );
+        assert_eq!(
+            tray_setting_action(MENU_MONITOR_PRIMARY, 4),
+            Some((SettingId::Monitor, SettingAction::SetMonitor(MonitorMode::Primary)))
+        );
+        for (command, mode) in [
+            (MENU_LAYOUT_EXPANDED, LayoutMode::Expanded),
+            (MENU_LAYOUT_COMPACT, LayoutMode::Compact),
+            (MENU_LAYOUT_AUTO, LayoutMode::Auto),
+            (MENU_LAYOUT_PERSISTENT_COMPACT, LayoutMode::PersistentCompact),
+        ] {
+            assert_eq!(
+                tray_setting_action(command, 4),
+                Some((SettingId::Layout, SettingAction::SetLayout(mode)))
+            );
+        }
+        // Display entries resolve only inside the live display count; a
+        // command past the last enumerated display is ignored rather than
+        // selecting a nonexistent monitor index.
+        assert_eq!(
+            tray_setting_action(MENU_MONITOR_DISPLAY_BASE, 2),
+            Some((SettingId::Monitor, SettingAction::SetMonitor(MonitorMode::Index(0))))
+        );
+        assert_eq!(
+            tray_setting_action(MENU_MONITOR_DISPLAY_BASE + 1, 2),
+            Some((SettingId::Monitor, SettingAction::SetMonitor(MonitorMode::Index(1))))
+        );
+        assert_eq!(tray_setting_action(MENU_MONITOR_DISPLAY_BASE + 2, 2), None);
+        assert_eq!(tray_setting_action(MENU_MONITOR_DISPLAY_BASE, 0), None);
     }
 
     #[test]
@@ -9274,6 +9400,40 @@ mod tests {
             genre: None,
             ..TrackInfo::default()
         }
+    }
+
+    #[test]
+    fn metadata_refresh_keeps_stored_state_and_detail_truthful() {
+        let mut state = headless_main_window_state();
+        let mut first = track("Song");
+        first.playback_state = Some(PlaybackState::Playing);
+        state.add_track(first);
+        assert_eq!(state.history.len(), 1);
+        assert_eq!(state.history.entries[0].state, PlaybackState::Playing);
+
+        // Same media refreshes in place with a changed playback state and new
+        // metadata: the stored entry must agree with the cells and the tooltip
+        // detail, not keep the old state while only repainting the row. Genre
+        // is not a `same_media` discriminator, so this is an update rather
+        // than a new-media row.
+        let mut refreshed = track("Song");
+        refreshed.genre = Some("Rock".into());
+        refreshed.playback_state = Some(PlaybackState::Paused);
+        state.add_track(refreshed);
+
+        assert_eq!(state.history.len(), 1, "refresh must not append a duplicate row");
+        let entry = &state.history.entries[0];
+        assert_eq!(entry.state, PlaybackState::Paused);
+        assert_eq!(
+            entry.cells,
+            history_cell_texts(&entry.track, &entry.at_label, PlaybackState::Paused)
+        );
+        assert_eq!(entry.track.genre.as_deref(), Some("Rock"));
+        assert_eq!(entry.cells[7], "Rock");
+        let detail = entry_detail(entry);
+        assert!(detail.lines().next().is_some_and(|line| line.contains("Paused")));
+        assert!(detail.lines().any(|line| line == "Rock"));
+        assert!(detail.lines().any(|line| line == "The Album"));
     }
 
     fn activity(title: &str, artist: &str, state: PlaybackState) -> CurrentActivity {
@@ -10161,6 +10321,100 @@ mod tests {
     }
 
     #[test]
+    fn tooltip_fallback_estimator_wraps_long_and_multiline_text() {
+        let single = estimate_tooltip_size("A single line", 1.0);
+        let three = estimate_tooltip_size("One\nTwo\nThree", 1.0);
+        assert!(single.0 > 0 && single.1 > 0);
+        assert!(three.1 >= single.1 + 30, "each explicit newline adds a line");
+        let long = "x".repeat(500);
+        let wrapped = estimate_tooltip_size(&long, 1.0);
+        assert!(wrapped.0 <= TOOLTIP_MAX_TIP_WIDTH);
+        assert!(wrapped.1 > single.1, "a long line must wrap to multiple lines");
+        let longer = estimate_tooltip_size(&"x".repeat(1000), 1.0);
+        assert!(longer.1 > wrapped.1, "more wrapped lines need more height");
+        let scaled = estimate_tooltip_size("A single line", 2.0);
+        assert!(
+            scaled.0 >= single.0 && scaled.1 > single.1,
+            "DPI scaling must grow the estimate"
+        );
+        for text in ["", "Playing", "One\nTwo", &long] {
+            let (w, h) = estimate_tooltip_size(text, 1.5);
+            assert!(w > 0 && h > 0);
+        }
+    }
+
+    #[test]
+    fn tooltip_origin_clamps_against_all_work_area_edges() {
+        let work = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1040,
+        };
+        let detail = "A long history detail line that wraps after several words\nSecond line\nThird line";
+        let (width, height) = estimate_tooltip_size(detail, 1.5);
+        assert!(width > 0 && height > 0);
+        for cursor in [
+            POINT { x: -1920, y: 0 },
+            POINT { x: -1, y: 0 },
+            POINT { x: -1920, y: 1039 },
+            POINT { x: -1, y: 1039 },
+            POINT { x: -1, y: 1040 },
+            POINT { x: -960, y: 500 },
+        ] {
+            let origin = clamp_tooltip_origin(cursor, width, height, work);
+            assert!(
+                origin.x >= work.left + TOOLTIP_EDGE_MARGIN,
+                "left edge violated for cursor {cursor:?}: {origin:?}"
+            );
+            assert!(
+                origin.y >= work.top + TOOLTIP_EDGE_MARGIN,
+                "top edge violated for cursor {cursor:?}: {origin:?}"
+            );
+            assert!(
+                origin.x + width <= work.right - TOOLTIP_EDGE_MARGIN,
+                "right edge violated for cursor {cursor:?}: {origin:?}"
+            );
+            assert!(
+                origin.y + height <= work.bottom - TOOLTIP_EDGE_MARGIN,
+                "bottom edge violated for cursor {cursor:?}: {origin:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn activity_position_rect_and_hit_test_agree_at_fractional_dpi_scales() {
+        let client_w = 1200;
+        for scale in [1.0f32, 1.1, 1.25, 1.3, 1.5, 2.0] {
+            let pad = (PAD * scale) as i32;
+            let sidebar_w = (SIDEBAR_W * scale).round() as i32;
+            let rect = activity_position_rect(sidebar_w, client_w, scale, pad);
+            assert_eq!(rect.left, sidebar_w + pad);
+            assert_eq!(rect.right, client_w - pad);
+            assert_eq!(rect.bottom - rect.top, (16.0 * scale) as i32);
+            // Top matches the paint/hover chain (per-term DPI scaling) rather
+            // than a single rounded sum of all constants.
+            let expected_top = (ART_Y * scale) as i32
+                + (ART_SIZE * scale).round() as i32
+                + (SEP_GAP * scale) as i32
+                + ((HIST_GAP + HIST_H) * scale) as i32
+                + (4.0 * scale) as i32;
+            assert_eq!(rect.top, expected_top, "scale {scale}");
+
+            let mid_y = (rect.top + rect.bottom) / 2;
+            assert!(activity_position_hit(&rect, rect.left, rect.top));
+            assert!(activity_position_hit(&rect, rect.right - 1, rect.bottom));
+            assert!(!activity_position_hit(&rect, rect.left - 1, mid_y));
+            assert!(
+                !activity_position_hit(&rect, rect.right, mid_y),
+                "x outside the row must never hit, even at matching y"
+            );
+            assert!(!activity_position_hit(&rect, rect.left + 1, rect.top - 1));
+            assert!(!activity_position_hit(&rect, rect.left + 1, rect.bottom + 1));
+        }
+    }
+
+    #[test]
     fn settings_focus_scroll_uses_client_coordinates_from_nonzero_offsets() {
         let current = 300;
         let client_h = 600;
@@ -10175,6 +10429,85 @@ mod tests {
         // their document position by applying a delta to the existing scroll.
         assert_eq!(settings_focus_scroll_y(current, 8, client_h, row_h), 8);
         assert_eq!(settings_focus_scroll_y(current, 592, client_h, row_h), 592);
+    }
+
+    fn headless_main_window_state() -> MainWindowState {
+        MainWindowState::new(
+            Arc::new(RwLock::new(Config::default())),
+            EventQueue::default(),
+            HWND::default(),
+            HINSTANCE::default(),
+            {
+                let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+                tx
+            },
+            Arc::new(Mutex::new(ControlMailbox::default())),
+        )
+    }
+
+    #[test]
+    fn settings_body_focus_uses_client_coordinate_scroll_delta() {
+        let mut state = headless_main_window_state();
+        let client_w = 1000;
+        let client_h = 600;
+        let scale = 1.0f32;
+        state.settings_scroll_y = 300;
+
+        // Already inside the visible band: motion must not move the scroll,
+        // even though the document itself is scrolled.
+        state.apply_settings_focus(HWND::default(), client_w, client_h, scale, 2, SettingSub::None, 280);
+        assert_eq!(state.settings_hover, Some((2, SettingSub::None)));
+        assert_eq!(state.settings_scroll_y, 300);
+
+        // Near the top edge: recenter by a delta from the current scroll,
+        // never by assigning `target.cy - client_h / 2` directly.
+        state.apply_settings_focus(HWND::default(), client_w, client_h, scale, 3, SettingSub::None, 8);
+        assert_eq!(state.settings_hover, Some((3, SettingSub::None)));
+        assert_eq!(state.settings_scroll_y, 8);
+
+        // Near the bottom edge: recenter downward from the current scroll.
+        state.settings_scroll_y = 300;
+        state.apply_settings_focus(HWND::default(), client_w, client_h, scale, 4, SettingSub::None, 592);
+        assert_eq!(state.settings_hover, Some((4, SettingSub::None)));
+        assert_eq!(state.settings_scroll_y, 592);
+    }
+
+    #[test]
+    fn keyboard_settings_entry_recenters_first_target_from_nonzero_scroll() {
+        let mut state = headless_main_window_state();
+        state.active_pane = Pane::Activity;
+        let client_w = 1000;
+        let client_h = 600;
+        let scale = 1.0f32;
+        let sidebar_w = (SIDEBAR_W * scale).round() as i32;
+        let pad = (PAD * scale) as i32;
+        state.settings_scroll_y = 300;
+
+        // Simulate leaving Settings scrolled down and re-entering it from the
+        // keyboard: the first control's client y is above the viewport at the
+        // preserved offset, so focus must clamp back to the top of the pane.
+        let scrolled_first = state
+            .settings_focus_targets(sidebar_w, client_w, pad, scale)
+            .first()
+            .copied()
+            .expect("settings has focusable controls");
+        assert!(scrolled_first.cy < 0, "setup must put the first control offscreen");
+        focus_first_settings_target(HWND::default(), &mut state, sidebar_w, client_w, client_h, pad, scale);
+        assert_eq!(
+            state.settings_hover,
+            Some((scrolled_first.row_index, scrolled_first.sub))
+        );
+        assert_eq!(state.settings_scroll_y, 0);
+        let focused = state
+            .settings_focus_targets(sidebar_w, client_w, pad, scale)
+            .into_iter()
+            .find(|t| t.row_index == scrolled_first.row_index && t.sub == scrolled_first.sub)
+            .expect("focused control still laid out");
+        assert!(
+            focused.cy >= 0 && focused.cy < client_h,
+            "focused first control must be on screen after entry, cy={}",
+            focused.cy
+        );
     }
 
     #[test]

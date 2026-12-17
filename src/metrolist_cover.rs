@@ -1,4 +1,4 @@
-//! Metrolist album-cover fallback.
+//! Metrolist album-cover fallback (opt-in, off by default).
 //!
 //! Metrolist's desktop SMTC integration can publish a track with no thumbnail
 //! at all: for some tracks its own cover URL is empty, so Windows receives no
@@ -6,11 +6,16 @@
 //! and cover URL, so WinGlance can fill the missing cover without guessing
 //! from title/artist search results.
 //!
-//! The work runs on a short-lived thread owned by the SMTC worker (see
+//! This is the application's only network path. It runs only when the user
+//! sets `behavior.metrolist_cover_fallback = true` in `config.toml` (default
+//! `false`); the SMTC worker samples that setting once at startup and never
+//! reads files or sends requests while it is false. The work runs on a
+//! short-lived thread owned by the SMTC worker (see
 //! `smtc::ListenerState::start_metrolist_cover`). This module only resolves the
 //! current song and fetches its image; the worker applies the result if the
-//! same track is still on the pill. Files are read-only, URLs are limited to
-//! an exact HTTPS host allowlist, and redirects are disabled.
+//! same track is still on the pill. Metrolist's state files are read-only,
+//! URLs are limited to an exact HTTPS host allowlist, redirects are disabled,
+//! and diagnostics never log track titles or artists.
 
 use crate::events::SourceIdentity;
 use serde::Deserialize;
@@ -156,10 +161,11 @@ pub(crate) struct CoverOutcome {
     pub(crate) prefetched: bool,
 }
 
-/// One completed next-entry lookup. `song_id` keys the bytes in the worker's
-/// prefetch cache; it is `None` whenever the lookup failed.
+/// One completed next-entry lookup. `key` is the stable prefetch key for the
+/// entry (see `cover_key_for`); it is `None` whenever the lookup failed before
+/// resolving the entry.
 pub(crate) struct CoverPrefetch {
-    pub(crate) song_id: Option<String>,
+    pub(crate) key: Option<String>,
     pub(crate) result: Result<CoverArt, CoverFailure>,
     pub(crate) state: Duration,
     pub(crate) settle: Duration,
@@ -170,8 +176,10 @@ pub(crate) struct CoverPrefetch {
 /// A prefetch result carried back to the worker with the identity that asked
 /// for it, so a stale result cannot be mistaken for the current track's.
 pub(crate) struct CoverPrefetchOutcome {
+    /// Monotonic request id owned by the worker slot that spawned this fetch.
+    pub(crate) generation: u64,
     pub(crate) query: CoverQuery,
-    pub(crate) song_id: Option<String>,
+    pub(crate) key: Option<String>,
     pub(crate) result: Result<CoverArt, CoverFailure>,
     pub(crate) started_at: Instant,
     pub(crate) state: Duration,
@@ -275,7 +283,7 @@ pub(crate) fn fetch_cover(query: &CoverQuery, prefetched: &HashMap<String, Arc<[
     let http_started = Instant::now();
     match settled.result {
         Ok(resolved) => {
-            if let Some(bytes) = prefetched_bytes(prefetched, resolved.song_id.as_deref()) {
+            if let Some(bytes) = prefetched_bytes(prefetched, &resolved.key) {
                 return CoverFetch {
                     result: Ok(CoverArt {
                         bytes,
@@ -329,7 +337,7 @@ pub(crate) fn fetch_next_cover(query: &CoverQuery) -> CoverPrefetch {
     let state = settled.state;
     let settle = settled.settle;
     match settled.result {
-        Ok((song_id, request)) => {
+        Ok((key, request)) => {
             let http_started = Instant::now();
             let (result, open) = match http_get(&request) {
                 Ok(body) => (
@@ -343,7 +351,7 @@ pub(crate) fn fetch_next_cover(query: &CoverQuery) -> CoverPrefetch {
                 Err(failure) => (Err(failure), Duration::ZERO),
             };
             CoverPrefetch {
-                song_id: Some(song_id),
+                key: Some(key),
                 result,
                 state,
                 settle,
@@ -352,7 +360,7 @@ pub(crate) fn fetch_next_cover(query: &CoverQuery) -> CoverPrefetch {
             }
         }
         Err(failure) => CoverPrefetch {
-            song_id: None,
+            key: None,
             result: Err(failure),
             state,
             settle,
@@ -362,11 +370,11 @@ pub(crate) fn fetch_next_cover(query: &CoverQuery) -> CoverPrefetch {
     }
 }
 
-/// Cover bytes prefetched for this exact queue entry, when available. The
-/// lookup is by the queue's own song id, so a display-name difference between
-/// what Metrolist announced and what the queue stores cannot cause a miss.
-fn prefetched_bytes(prefetched: &HashMap<String, Arc<[u8]>>, song_id: Option<&str>) -> Option<Arc<[u8]>> {
-    prefetched.get(song_id?).cloned()
+/// Cover bytes prefetched for this exact queue entry, when available. Both the
+/// prefetch and the current-track lookup derive the key with `cover_key_for`,
+/// so a display-name difference or an id-less thumbnail-only entry cannot miss.
+fn prefetched_bytes(prefetched: &HashMap<String, Arc<[u8]>>, key: &str) -> Option<Arc<[u8]>> {
+    prefetched.get(key).cloned()
 }
 
 /// State-side failures that a settle wait can clear: Metrolist may not have
@@ -418,11 +426,11 @@ fn read_capped(path: &Path, cap: u64) -> Result<Option<Vec<u8>>, CoverFailure> {
     Ok(Some(bytes))
 }
 
-/// A matched queue entry plus its cover URL. The song id lets the fallback
-/// reuse cover bytes that a prefetch already downloaded.
+/// A matched queue entry plus its cover URL and stable prefetch key. The key
+/// lets the fallback reuse cover bytes that a prefetch already downloaded.
 #[derive(Debug)]
 struct ResolvedCover {
-    song_id: Option<String>,
+    key: String,
     request: CoverRequest,
 }
 
@@ -447,10 +455,9 @@ fn resolve_cover_from_dir(dir: &Path, query: &CoverQuery) -> Result<ResolvedCove
         .as_ref()
         .ok_or_else(|| CoverFailure::new("state-malformed"))?;
     let song = select_song(queue, state.revision.as_deref(), position.as_ref(), query)?;
-    Ok(ResolvedCover {
-        song_id: song.id.clone(),
-        request: cover_url_for(song)?,
-    })
+    let request = cover_url_for(song)?;
+    let key = cover_key_for(song, &request);
+    Ok(ResolvedCover { key, request })
 }
 
 fn resolve_next_from_dir(dir: &Path, query: &CoverQuery) -> Result<(String, CoverRequest), CoverFailure> {
@@ -460,12 +467,21 @@ fn resolve_next_from_dir(dir: &Path, query: &CoverQuery) -> Result<(String, Cove
         .as_ref()
         .ok_or_else(|| CoverFailure::new("state-malformed"))?;
     let next = next_song(queue, state.revision.as_deref(), position.as_ref(), query)?;
-    let song_id = next
-        .id
-        .as_deref()
-        .filter(|id| valid_video_id(id))
-        .ok_or_else(|| CoverFailure::new("no-next-id"))?;
-    Ok((song_id.to_owned(), cover_url_for(next)?))
+    let request = cover_url_for(next)?;
+    let key = cover_key_for(next, &request);
+    Ok((key, request))
+}
+
+/// The one stable cache key shared by the next-entry prefetch and the
+/// current-track fallback: the validated video id when the entry has one,
+/// otherwise the validated cover URL the request will fetch. Video ids and
+/// URLs cannot collide, and both paths inspect the same queue entry, so they
+/// always agree without depending on the announced title/artist.
+fn cover_key_for(song: &PersistedSong, request: &CoverRequest) -> String {
+    match song.id.as_deref().filter(|id| valid_video_id(id)) {
+        Some(id) => id.to_owned(),
+        None => format!("https://{}{}", request.host, request.path),
+    }
 }
 
 fn select_song<'a>(
@@ -628,15 +644,18 @@ fn artist_matches(song: &PersistedSong, smtc_artist: &str) -> bool {
 }
 
 fn duration_matches(song: &PersistedSong, smtc_duration: Option<u64>) -> bool {
-    match (song.duration, smtc_duration) {
-        // State durations are whole seconds; SMTC can round the same track
-        // down by one. Two and a half seconds absorbs that without accepting
-        // a different edit of the song.
-        (Some(state), Some(smtc)) => state > 0.0 && (state - smtc as f64).abs() <= 2.5,
-        // A null duration (some Metrolist entries have it) must not veto an
-        // otherwise exact title/artist match.
-        _ => true,
-    }
+    // A missing, zero or non-finite duration on either side means "duration
+    // unavailable" and does not veto an otherwise exact title/artist match.
+    // Positive values are whole seconds; SMTC can round the same track down by
+    // one. Two and a half seconds absorbs that without accepting a different
+    // edit of the song.
+    let Some(state) = song.duration.filter(|state| state.is_finite() && *state > 0.0) else {
+        return true;
+    };
+    let Some(smtc) = smtc_duration.filter(|seconds| *seconds > 0) else {
+        return true;
+    };
+    (state - smtc as f64).abs() <= 2.5
 }
 
 /// Lowercase, strip diacritic-adjacent punctuation and collapse separators.
@@ -673,13 +692,12 @@ fn normalize_artist(value: &str) -> String {
     let normalized = normalize(value);
     // YouTube auto-generates "<artist> - Topic" channels. SMTC sometimes
     // reports the suffix, sometimes the clean artist, so remove it from both
-    // sides. A one-word remainder is kept so the artist "Topic" survives.
-    if let Some(stripped) = normalized.strip_suffix(" topic")
-        && stripped.contains(' ')
-    {
-        return stripped.to_owned();
+    // sides. Keep the whole name when nothing precedes the suffix so a literal
+    // artist named "Topic" still matches.
+    match normalized.strip_suffix(" topic") {
+        Some(stripped) if !stripped.is_empty() => stripped.to_owned(),
+        _ => normalized,
     }
-    normalized
 }
 
 fn cover_url_for(song: &PersistedSong) -> Result<CoverRequest, CoverFailure> {
@@ -1159,11 +1177,48 @@ mod tests {
     }
 
     #[test]
+    fn one_word_topic_channel_strips_suffix_but_literal_topic_artist_survives() {
+        assert_eq!(normalize_artist("Adele - Topic"), "adele");
+        assert_eq!(normalize_artist("Adele"), "adele");
+        assert_eq!(normalize_artist("Topic"), "topic");
+
+        let channel = vec![song("AAAAAAAAAAA", "Hello", "Adele - Topic", None, Some(295.0))];
+        let channel_queue = queue(channel, vec![0], vec![0], Some(0));
+        let matched = select_song(&channel_queue, None, None, &query("Hello", "Adele", Some(295))).unwrap();
+        assert_eq!(matched.id.as_deref(), Some("AAAAAAAAAAA"));
+
+        let literal = vec![song("BBBBBBBBBBB", "Song", "Topic", None, Some(100.0))];
+        let literal_queue = queue(literal, vec![0], vec![0], Some(0));
+        let matched = select_song(&literal_queue, None, None, &query("Song", "Topic", Some(100))).unwrap();
+        assert_eq!(matched.id.as_deref(), Some("BBBBBBBBBBB"));
+    }
+
+    #[test]
     fn duration_beyond_tolerance_rejects_a_different_edit() {
         let songs = vec![song("AAAAAAAAAAA", "Song", "Artist", None, Some(200.0))];
         let queue = queue(songs, vec![0], vec![0], Some(0));
         let failure = select_song(&queue, None, None, &query("Song", "Artist", Some(150))).unwrap_err();
         assert_eq!(failure.reason, "no-match");
+    }
+
+    #[test]
+    fn duration_matching_treats_zero_or_missing_on_either_side_as_unavailable() {
+        for state in [None, Some(0.0), Some(-1.0), Some(f64::NAN)] {
+            assert!(
+                duration_matches(&song("AAAAAAAAAAA", "Song", "Artist", None, state), Some(100)),
+                "state duration {state:?} must not veto"
+            );
+        }
+        let state = song("AAAAAAAAAAA", "Song", "Artist", None, Some(100.0));
+        assert!(duration_matches(&state, None));
+        assert!(duration_matches(&state, Some(0)));
+        assert!(duration_matches(&state, Some(98)));
+        assert!(duration_matches(&state, Some(102)));
+        assert!(!duration_matches(&state, Some(97)));
+        assert!(!duration_matches(&state, Some(103)));
+        let boundary = song("AAAAAAAAAAA", "Song", "Artist", None, Some(102.5));
+        assert!(duration_matches(&boundary, Some(100)));
+        assert!(!duration_matches(&boundary, Some(99)));
     }
 
     #[test]
@@ -1396,7 +1451,7 @@ mod tests {
         // tried first, fails the identity check, and the state index then
         // resolves "Shake It Off".
         let resolved = resolve_cover_from_dir(&dir.0, &query("Shake It Off", "Taylor Swift", Some(218))).unwrap();
-        assert_eq!(resolved.song_id.as_deref(), Some("sWMk8dwljFU"));
+        assert_eq!(resolved.key, "sWMk8dwljFU");
         assert_eq!(resolved.request.host, "yt3.googleusercontent.com");
         assert_eq!(resolved.request.via, "thumbnail");
     }
@@ -1458,9 +1513,8 @@ mod tests {
         });
         std::fs::write(dir.0.join(STATE_FILE), serde_json::to_vec(&state).unwrap()).unwrap();
 
-        let (song_id, request) =
-            resolve_next_from_dir(&dir.0, &query("Shake It Off", "Taylor Swift", Some(219))).unwrap();
-        assert_eq!(song_id, "othervideo1");
+        let (key, request) = resolve_next_from_dir(&dir.0, &query("Shake It Off", "Taylor Swift", Some(219))).unwrap();
+        assert_eq!(key, "othervideo1");
         assert_eq!(request.host, "i.ytimg.com");
         assert_eq!(request.path, "/vi/othervideo1/maxresdefault.jpg");
         assert_eq!(request.via, "thumbnail");
@@ -1470,7 +1524,49 @@ mod tests {
     }
 
     #[test]
-    fn resolve_next_refuses_a_next_entry_without_a_valid_id() {
+    fn resolve_next_supports_a_thumbnail_only_entry_with_one_shared_key() {
+        let dir = TempDir::new("next-thumbnail-only");
+        let thumbnail = "https://yt3.googleusercontent.com/GcrDhHXqrPm4BjS=w544-h544-l90-rj";
+        let state = serde_json::json!({
+            "queue": {
+                "songs": [
+                    {
+                        "id": "sWMk8dwljFU",
+                        "title": "Shake It Off",
+                        "artists": [{"name": "Taylor Swift"}],
+                        "duration": 219
+                    },
+                    {
+                        "id": "too-short",
+                        "title": "Broken ID",
+                        "artists": [{"name": "Other Artist"}],
+                        "duration": 100,
+                        "thumbnail": thumbnail
+                    }
+                ],
+                "occurrences": [0, 1],
+                "originalIndices": [0, 1],
+                "currentIndex": 0
+            }
+        });
+        std::fs::write(dir.0.join(STATE_FILE), serde_json::to_vec(&state).unwrap()).unwrap();
+
+        let (next_key, request) =
+            resolve_next_from_dir(&dir.0, &query("Shake It Off", "Taylor Swift", Some(219))).unwrap();
+        assert_eq!(request.host, "yt3.googleusercontent.com");
+        assert_eq!(request.via, "thumbnail");
+        assert_eq!(next_key, thumbnail);
+
+        // The current-track lookup for that same entry derives the identical
+        // key, so prefetched bytes are reusable despite the invalid id.
+        let resolved = resolve_cover_from_dir(&dir.0, &query("Broken ID", "Other Artist", Some(100))).unwrap();
+        assert_eq!(resolved.key, next_key);
+        assert_eq!(resolved.request.host, request.host);
+        assert_eq!(resolved.request.path, request.path);
+    }
+
+    #[test]
+    fn resolve_next_rejects_an_entry_without_a_valid_id_or_thumbnail() {
         let dir = TempDir::new("next-id");
         let state = serde_json::json!({
             "queue": {
@@ -1496,20 +1592,23 @@ mod tests {
         std::fs::write(dir.0.join(STATE_FILE), serde_json::to_vec(&state).unwrap()).unwrap();
 
         let failure = resolve_next_from_dir(&dir.0, &query("Shake It Off", "Taylor Swift", Some(219))).unwrap_err();
-        assert_eq!(failure.reason, "no-next-id");
+        assert_eq!(failure.reason, "no-cover-url");
     }
 
     #[test]
-    fn prefetched_bytes_hit_only_the_matched_song_id() {
+    fn prefetched_bytes_hit_the_shared_id_or_url_key() {
         let mut prefetched = HashMap::new();
         let bytes: Arc<[u8]> = Arc::from(&[1u8, 2, 3][..]);
+        let url = "https://yt3.googleusercontent.com/GcrDhHXqrPm4BjS=w544-h544-l90-rj";
         prefetched.insert("BBBBBBBBBBB".to_owned(), bytes.clone());
+        prefetched.insert(url.to_owned(), bytes.clone());
         assert_eq!(
-            prefetched_bytes(&prefetched, Some("BBBBBBBBBBB")).as_deref(),
+            prefetched_bytes(&prefetched, "BBBBBBBBBBB").as_deref(),
             Some(&bytes[..])
         );
-        assert!(prefetched_bytes(&prefetched, Some("AAAAAAAAAAA")).is_none());
-        assert!(prefetched_bytes(&prefetched, None).is_none());
+        assert_eq!(prefetched_bytes(&prefetched, url).as_deref(), Some(&bytes[..]));
+        assert!(prefetched_bytes(&prefetched, "AAAAAAAAAAA").is_none());
+        assert!(prefetched_bytes(&prefetched, "https://i.ytimg.com/vi/AAAAAAAAAAA/mqdefault.jpg").is_none());
     }
 
     #[test]

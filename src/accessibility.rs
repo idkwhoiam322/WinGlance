@@ -521,13 +521,16 @@ struct PickerProvider {
 }
 
 impl PickerProvider {
+    fn snapshot(&self) -> Option<Arc<crate::process_picker::PickerAccessibilitySnapshot>> {
+        crate::process_picker::picker_accessibility_snapshot(self.parent)
+    }
+
     fn resolve(&self) -> Option<crate::process_picker::PickerAccessibleRow> {
         let PickerProviderKind::Child(index) = self.kind else {
             return None;
         };
-        crate::process_picker::picker_accessibility_rows(self.parent)
-            .into_iter()
-            .find(|row| row.index == index)
+        let snapshot = self.snapshot()?;
+        snapshot.rows().iter().find(|row| row.index == index).cloned()
     }
 
     fn make(&self, kind: PickerProviderKind) -> PickerProvider {
@@ -635,9 +638,9 @@ impl IRawElementProviderSimple_Impl for PickerProvider_Impl {
             }
             if propertyid == UIA_HasKeyboardFocusPropertyId {
                 let focused = match this.kind {
-                    PickerProviderKind::Child(index) => {
-                        crate::process_picker::picker_selected_index(this.parent) == Some(index)
-                    }
+                    PickerProviderKind::Child(index) => this
+                        .snapshot()
+                        .is_some_and(|snapshot| snapshot.selected_index() == Some(index)),
                     PickerProviderKind::Root => false,
                 };
                 return Ok(VARIANT::from(focused));
@@ -661,7 +664,8 @@ impl IRawElementProviderFragment_Impl for PickerProvider_Impl {
     fn Navigate(&self, direction: NavigateDirection) -> windows::core::Result<IRawElementProviderFragment> {
         catch_uia("picker UIA Navigate", || {
             let this = &self.this;
-            let rows = crate::process_picker::picker_accessibility_rows(this.parent);
+            let rows = this.snapshot().ok_or_else(Error::empty)?;
+            let rows = rows.rows();
             match this.kind {
                 PickerProviderKind::Root => {
                     if direction == NavigateDirection_FirstChild
@@ -706,17 +710,7 @@ impl IRawElementProviderFragment_Impl for PickerProvider_Impl {
         catch_uia("picker UIA BoundingRectangle", || {
             let this = &self.this;
             let client = match this.kind {
-                PickerProviderKind::Root => {
-                    let mut rect = RECT::default();
-                    if this.listbox.0.is_null() {
-                        None
-                    } else {
-                        unsafe {
-                            let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(this.listbox, &mut rect);
-                        }
-                        Some(rect)
-                    }
-                }
+                PickerProviderKind::Root => this.snapshot().map(|snapshot| snapshot.root_rect()),
                 PickerProviderKind::Child(_) => this.resolve().map(|row| row.rect),
             };
             Ok(client.map_or(UiaRect::default(), |rect| this.screen_rect(rect)))
@@ -745,6 +739,9 @@ impl IRawElementProviderFragmentRoot_Impl for PickerProvider_Impl {
     fn ElementProviderFromPoint(&self, x: f64, y: f64) -> windows::core::Result<IRawElementProviderFragment> {
         catch_uia("picker UIA ElementProviderFromPoint", || {
             let this = &self.this;
+            let Some(snapshot) = this.snapshot() else {
+                return Ok(this.root_fragment());
+            };
             let mut point = POINT {
                 x: x as i32,
                 y: y as i32,
@@ -754,7 +751,7 @@ impl IRawElementProviderFragmentRoot_Impl for PickerProvider_Impl {
                     let _ = ScreenToClient(this.listbox, &mut point);
                 }
             }
-            for row in crate::process_picker::picker_accessibility_rows(this.parent) {
+            for row in snapshot.rows() {
                 if point.x >= row.rect.left
                     && point.x < row.rect.right
                     && point.y >= row.rect.top
@@ -769,7 +766,7 @@ impl IRawElementProviderFragmentRoot_Impl for PickerProvider_Impl {
 
     fn GetFocus(&self) -> windows::core::Result<IRawElementProviderFragment> {
         catch_uia("picker UIA GetFocus", || {
-            let Some(index) = crate::process_picker::picker_selected_index(self.this.parent) else {
+            let Some(index) = self.this.snapshot().and_then(|snapshot| snapshot.selected_index()) else {
                 return Err(Error::empty());
             };
             Ok(self.this.child_fragment(index))
@@ -799,7 +796,8 @@ impl IToggleProvider_Impl for PickerProvider_Impl {
 }
 
 pub fn picker_provider(parent: HWND, listbox: HWND) -> Option<IRawElementProviderSimple> {
-    if crate::process_picker::picker_accessibility_rows(parent).is_empty() {
+    let snapshot = crate::process_picker::picker_accessibility_snapshot(parent)?;
+    if snapshot.rows().is_empty() {
         return None;
     }
     Some(
@@ -1052,6 +1050,251 @@ mod tests {
             assert_eq!(second, 0x0503);
             SafeArrayDestroy(array).ok().unwrap();
         }
+    }
+
+    fn variant_bstr(variant: &VARIANT) -> String {
+        use windows::Win32::System::Variant::VT_BSTR;
+        unsafe {
+            let v = &variant.Anonymous.Anonymous;
+            assert_eq!(v.vt, VT_BSTR, "expected a BSTR variant");
+            let bstr: BSTR = (*v.Anonymous.bstrVal).clone();
+            bstr.to_string()
+        }
+    }
+
+    #[test]
+    fn retained_picker_provider_tracks_snapshot_and_degrades_after_teardown() {
+        use crate::process_picker::{PickerAccessibilitySnapshot, PickerAccessibleRow};
+        use std::convert::TryFrom;
+
+        let parent = HWND(0x1234usize as *mut std::ffi::c_void);
+        let other_parent = HWND(0x5678usize as *mut std::ffi::c_void);
+        crate::process_picker::clear_picker_accessibility_snapshot(parent);
+        crate::process_picker::clear_picker_accessibility_snapshot(other_parent);
+        assert!(crate::process_picker::picker_accessibility_snapshot(parent).is_none());
+
+        let rect_a = RECT {
+            left: 10,
+            top: 20,
+            right: 210,
+            bottom: 44,
+        };
+        let rect_b = RECT {
+            left: 30,
+            top: 60,
+            right: 230,
+            bottom: 84,
+        };
+        let root_a = RECT {
+            left: 0,
+            top: 0,
+            right: 400,
+            bottom: 300,
+        };
+        let root_b = RECT {
+            left: 0,
+            top: 0,
+            right: 420,
+            bottom: 320,
+        };
+        let row = |index: usize, name: &str, checked: bool, rect: RECT| PickerAccessibleRow {
+            index,
+            name: name.into(),
+            checked,
+            toggleable: true,
+            rect,
+        };
+
+        // Snapshot A: two rows, row 0 checked and selected.
+        crate::process_picker::store_picker_accessibility_snapshot(
+            parent,
+            Arc::new(PickerAccessibilitySnapshot::new(
+                vec![
+                    row(0, "Spotify", true, rect_a),
+                    row(
+                        1,
+                        "Chrome",
+                        false,
+                        RECT {
+                            left: 10,
+                            top: 44,
+                            right: 210,
+                            bottom: 68,
+                        },
+                    ),
+                ],
+                Some(0),
+                root_a,
+            )),
+        );
+        let provider = picker_provider(parent, HWND::default()).expect("rows must expose a root provider");
+        let root_fragment: IRawElementProviderFragment = provider.cast().unwrap();
+        let root_provider: IRawElementProviderFragmentRoot = provider.cast().unwrap();
+        assert_eq!(
+            variant_bstr(&unsafe { provider.GetPropertyValue(UIA_NamePropertyId) }.unwrap()),
+            "App selection"
+        );
+        let bounds = unsafe { root_fragment.BoundingRectangle() }.unwrap();
+        assert_eq!(
+            (bounds.left, bounds.top, bounds.width, bounds.height),
+            (0.0, 0.0, 400.0, 300.0)
+        );
+
+        // Retain one child provider across later snapshot replacements and
+        // teardown, matching UIA core's provider retention.
+        let first = unsafe { root_fragment.Navigate(NavigateDirection_FirstChild) }.unwrap();
+        let first_simple: IRawElementProviderSimple = first.cast().unwrap();
+        assert_eq!(
+            variant_bstr(&unsafe { first_simple.GetPropertyValue(UIA_NamePropertyId) }.unwrap()),
+            "Spotify"
+        );
+        let bounds = unsafe { first.BoundingRectangle() }.unwrap();
+        assert_eq!(
+            (bounds.left, bounds.top, bounds.width, bounds.height),
+            (10.0, 20.0, 200.0, 24.0)
+        );
+        let toggle: IToggleProvider = unsafe { first_simple.GetPatternProvider(UIA_TogglePatternId) }
+            .unwrap()
+            .cast()
+            .unwrap();
+        assert_eq!(unsafe { toggle.ToggleState() }.unwrap().0, ToggleState_On.0);
+        let focused: bool =
+            bool::try_from(&unsafe { first_simple.GetPropertyValue(UIA_HasKeyboardFocusPropertyId) }.unwrap()).unwrap();
+        assert!(focused, "the selected row reports keyboard focus");
+        let focus = unsafe { root_provider.GetFocus() }.unwrap();
+        let focus_simple: IRawElementProviderSimple = focus.cast().unwrap();
+        assert_eq!(
+            variant_bstr(&unsafe { focus_simple.GetPropertyValue(UIA_NamePropertyId) }.unwrap()),
+            "Spotify"
+        );
+        let hit = unsafe { root_provider.ElementProviderFromPoint(15.0, 30.0) }.unwrap();
+        let hit_simple: IRawElementProviderSimple = hit.cast().unwrap();
+        assert_eq!(
+            variant_bstr(&unsafe { hit_simple.GetPropertyValue(UIA_NamePropertyId) }.unwrap()),
+            "Spotify"
+        );
+        let miss = unsafe { root_provider.ElementProviderFromPoint(390.0, 290.0) }.unwrap();
+        let miss_simple: IRawElementProviderSimple = miss.cast().unwrap();
+        assert_eq!(
+            variant_bstr(&unsafe { miss_simple.GetPropertyValue(UIA_NamePropertyId) }.unwrap()),
+            "App selection"
+        );
+
+        // Snapshot B: row 0 toggled off and moved, row 1 selected.
+        crate::process_picker::store_picker_accessibility_snapshot(
+            parent,
+            Arc::new(PickerAccessibilitySnapshot::new(
+                vec![
+                    row(0, "Spotify updated", false, rect_b),
+                    row(
+                        1,
+                        "Chrome",
+                        true,
+                        RECT {
+                            left: 30,
+                            top: 84,
+                            right: 230,
+                            bottom: 108,
+                        },
+                    ),
+                ],
+                Some(1),
+                root_b,
+            )),
+        );
+        assert_eq!(
+            variant_bstr(&unsafe { first_simple.GetPropertyValue(UIA_NamePropertyId) }.unwrap()),
+            "Spotify updated",
+            "retained provider must read the latest snapshot"
+        );
+        let bounds = unsafe { first.BoundingRectangle() }.unwrap();
+        assert_eq!(
+            (bounds.left, bounds.top, bounds.width, bounds.height),
+            (30.0, 60.0, 200.0, 24.0),
+            "bounds must not stay on the old snapshot"
+        );
+        assert_eq!(
+            unsafe { toggle.ToggleState() }.unwrap().0,
+            ToggleState_Off.0,
+            "toggle state must follow the latest snapshot"
+        );
+        let focused: bool =
+            bool::try_from(&unsafe { first_simple.GetPropertyValue(UIA_HasKeyboardFocusPropertyId) }.unwrap()).unwrap();
+        assert!(!focused, "selection moved to row 1");
+        let focus = unsafe { root_provider.GetFocus() }.unwrap();
+        let focus_simple: IRawElementProviderSimple = focus.cast().unwrap();
+        assert_eq!(
+            variant_bstr(&unsafe { focus_simple.GetPropertyValue(UIA_NamePropertyId) }.unwrap()),
+            "Chrome"
+        );
+        let bounds = unsafe { root_fragment.BoundingRectangle() }.unwrap();
+        assert_eq!(
+            (bounds.left, bounds.top, bounds.width, bounds.height),
+            (0.0, 0.0, 420.0, 320.0)
+        );
+
+        // Teardown clears this picker's snapshot; the retained provider now
+        // degrades to empty answers.
+        crate::process_picker::clear_picker_accessibility_snapshot(parent);
+        assert!(crate::process_picker::picker_accessibility_snapshot(parent).is_none());
+        assert_eq!(
+            variant_bstr(&unsafe { first_simple.GetPropertyValue(UIA_NamePropertyId) }.unwrap()),
+            "",
+            "no stale name after teardown"
+        );
+        let bounds = unsafe { first.BoundingRectangle() }.unwrap();
+        assert_eq!(bounds.width, 0.0, "no stale bounds after teardown");
+        assert_eq!(
+            unsafe { toggle.ToggleState() }.unwrap().0,
+            ToggleState_Off.0,
+            "no stale toggle state after teardown"
+        );
+        let focused: bool =
+            bool::try_from(&unsafe { first_simple.GetPropertyValue(UIA_HasKeyboardFocusPropertyId) }.unwrap()).unwrap();
+        assert!(!focused, "no stale focus after teardown");
+        assert!(
+            unsafe { first_simple.GetPatternProvider(UIA_TogglePatternId) }.is_err(),
+            "no patterns after teardown"
+        );
+        assert!(unsafe { root_provider.GetFocus() }.is_err(), "no focus after teardown");
+        assert!(
+            picker_provider(parent, HWND::default()).is_none(),
+            "no root provider after teardown"
+        );
+        let bounds = unsafe { root_fragment.BoundingRectangle() }.unwrap();
+        assert_eq!(bounds.width, 0.0, "no stale root bounds after teardown");
+
+        // A snapshot stored for another picker window must not leak into this
+        // destroyed window's retained provider, and a stale teardown for this
+        // window must not erase the newer window's snapshot.
+        crate::process_picker::store_picker_accessibility_snapshot(
+            other_parent,
+            Arc::new(PickerAccessibilitySnapshot::new(
+                vec![row(0, "Other", true, rect_a)],
+                Some(0),
+                root_a,
+            )),
+        );
+        assert_eq!(
+            variant_bstr(&unsafe { first_simple.GetPropertyValue(UIA_NamePropertyId) }.unwrap()),
+            "",
+            "another window's snapshot must not leak into a destroyed picker's provider"
+        );
+        crate::process_picker::clear_picker_accessibility_snapshot(parent);
+        assert!(
+            crate::process_picker::picker_accessibility_snapshot(other_parent).is_some(),
+            "a stale teardown must not clear the newer picker's snapshot"
+        );
+        let other = picker_provider(other_parent, HWND::default()).expect("other window snapshot stays live");
+        let other_fragment: IRawElementProviderFragment = other.cast().unwrap();
+        let other_first = unsafe { other_fragment.Navigate(NavigateDirection_FirstChild) }.unwrap();
+        let other_first_simple: IRawElementProviderSimple = other_first.cast().unwrap();
+        assert_eq!(
+            variant_bstr(&unsafe { other_first_simple.GetPropertyValue(UIA_NamePropertyId) }.unwrap()),
+            "Other"
+        );
+        crate::process_picker::clear_picker_accessibility_snapshot(other_parent);
+        assert!(crate::process_picker::picker_accessibility_snapshot(other_parent).is_none());
     }
 
     #[test]

@@ -701,6 +701,31 @@ the same struct-field limitation as the copy side. Every current read site
 is compliant (sliced or explicitly NUL-trimmed), so the guard passes today
 and catches a reintroduction.
 
+## Metrolist cover fallback
+
+WinGlance is offline by default. The one network path is
+`behavior.metrolist_cover_fallback` (default `false`, `config.toml` only, sampled
+by the SMTC worker through `ListenerSeed` at startup; a hand edit needs a
+restart). While it is false the worker reads no Metrolist files and starts no
+cover or prefetch request.
+
+When explicitly enabled, `src/metrolist_cover.rs` handles tracks whose SMTC
+source is `Metrolist` and whose media properties carry no thumbnail. A
+short-lived worker-owned thread reads Metrolist's queue state read-only from
+`%XDG_CONFIG_HOME%\metrolist\settings-blobs` (or
+`%USERPROFILE%\.config\metrolist\settings-blobs` when `XDG_CONFIG_HOME` is
+unset), with byte caps on `persistentPlaybackState` and
+`persistentPlaybackPosition`. It matches the current track against the queue
+and fetches the cover only from an exact allowlist of three hosts
+(`yt3.googleusercontent.com`, `lh3.googleusercontent.com`, `i.ytimg.com`),
+over HTTPS, through the Windows system proxy, with redirects disabled, ASCII
+segment-path validation, a 4 MiB response cap, and JPEG/PNG checks. A
+one-entry-ahead prefetch uses the same allowlisted path. Covers are cached in
+the worker under bounded entry/byte caches and keyed by the queue entry's
+validated video id or validated thumbnail URL; fallback diagnostics log
+timing, host, byte count and reason tokens only, never track titles or
+artists.
+
 ## UI Automation event surface
 
 Both windows expose UI Automation (UIA) providers; a screen reader only

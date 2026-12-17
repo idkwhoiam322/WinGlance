@@ -369,6 +369,13 @@ pub struct BehaviorConfig {
     /// Whether the pill shows notifications. Persisted so a toggle survives a
     /// restart; the main window is the owner, the overlay mirrors it.
     pub notifications_enabled: bool,
+    /// Explicit opt-in for the Metrolist album-cover fallback: reads
+    /// Metrolist's local settings-blobs queue files (read-only) and, when the
+    /// current track has no app thumbnail, makes an HTTPS request to one of
+    /// three allowlisted image hosts. Off by default because it is the only
+    /// outbound network path in WinGlance. Configurable only via config.toml,
+    /// not the Settings UI; a hand edit requires a restart.
+    pub metrolist_cover_fallback: bool,
     pub debounce_ms: u64,
     /// How long the cursor must rest on a history-table cell before its
     /// tooltip appears, in milliseconds. Default: 300.
@@ -543,6 +550,7 @@ impl Default for BehaviorConfig {
             enable_track_change: true,
             enable_playback_state_change: true,
             notifications_enabled: true,
+            metrolist_cover_fallback: false,
             debounce_ms: 200,
             history_tooltip_dwell_ms: 300,
             start_on_login: false,
@@ -1297,6 +1305,16 @@ mod tests {
         assert!(!config.behavior.start_on_login);
         assert!(config.behavior.start_in_tray);
         assert!(config.behavior.close_to_tray);
+    }
+
+    #[test]
+    fn metrolist_cover_fallback_defaults_off_and_loads_an_explicit_on() {
+        let config = Config::default();
+        assert!(!config.behavior.metrolist_cover_fallback);
+        let omitted: Config = toml::from_str("[behavior]\nnotifications_enabled = true\n").unwrap();
+        assert!(!omitted.behavior.metrolist_cover_fallback);
+        let explicit_on: Config = toml::from_str("[behavior]\nmetrolist_cover_fallback = true\n").unwrap();
+        assert!(explicit_on.behavior.metrolist_cover_fallback);
     }
 
     #[test]

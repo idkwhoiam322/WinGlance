@@ -310,6 +310,33 @@ fn install_crash_handler(logs_dir: &Path) {
     }
 }
 
+/// Escape embedded controls/newlines and bound a panic payload so one crash
+/// record stays one line. The 512-character bound applies to source characters
+/// before escaping.
+fn sanitize_panic_payload(raw: &str) -> String {
+    let mut sanitized = String::new();
+    let mut total = 0usize;
+    for c in raw.chars() {
+        total += 1;
+        if total > 512 {
+            continue;
+        }
+        match c {
+            '\n' => sanitized.push_str("\\n"),
+            '\r' => sanitized.push_str("\\r"),
+            '\t' => sanitized.push_str("\\t"),
+            c if c.is_control() || c == '\u{2028}' || c == '\u{2029}' => {
+                sanitized.push_str(&format!("\\u{{{:x}}}", c as u32));
+            }
+            c => sanitized.push(c),
+        }
+    }
+    if total > 512 {
+        sanitized.push_str(&format!("…[truncated {} chars omitted]", total - 512));
+    }
+    sanitized
+}
+
 /// Writes Rust panics to crash.log. A panic in a window-proc unwinds across
 /// the extern "C" boundary, which aborts the process silently (no access
 /// violation, so the vectored handler never fires) — without this hook a
@@ -327,15 +354,9 @@ fn install_panic_hook() {
         };
         // Bound the payload: a hostile SMTC title (up to MAX_META_CHARS or a
         // 100 KiB injected string that reached a panic! site) must not make
-        // this single crash.log line unbounded. Truncate to 512 chars with an
-        // omission note so the loop signature survives.
-        let payload = if raw_payload.chars().count() > 512 {
-            let keep: String = raw_payload.chars().take(512).collect();
-            let omitted = raw_payload.chars().count() - 512;
-            format!("{keep}…[truncated {omitted} chars omitted]")
-        } else {
-            raw_payload
-        };
+        // this single crash.log line unbounded, and embedded controls/newlines
+        // must not forge extra line-oriented records.
+        let payload = sanitize_panic_payload(&raw_payload);
         let location = info.location().map(|l| l.to_string()).unwrap_or_default();
         // Wall-clock timestamp so a record correlates with the live log's
         // sessions (the vectored handler records uptime-ms instead — it
@@ -1291,6 +1312,7 @@ fn main() -> Result<()> {
                     smtc::ListenerSeed {
                         media_sources: cfg.behavior.media_sources.clone(),
                         debounce_ms: cfg.behavior.debounce_ms,
+                        metrolist_cover_fallback: cfg.behavior.metrolist_cover_fallback,
                     }
                 };
                 let worker = thread::Builder::new()
@@ -1877,6 +1899,17 @@ mod tests {
     // feature this crate does not enable; these values are stable ABI.
     const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
     const SYSTEM_MANDATORY_LABEL_ACE_TYPE: u8 = 0x11;
+
+    #[test]
+    fn panic_payload_escapes_controls_and_newlines_within_the_bound() {
+        let escaped = sanitize_panic_payload("a\nb\rc\u{0}\u{7f}\u{85}\u{2028}d");
+        assert_eq!(escaped, "a\\nb\\rc\\u{0}\\u{7f}\\u{85}\\u{2028}d");
+        assert!(!escaped.contains('\n'));
+        let long = "x".repeat(600);
+        let truncated = sanitize_panic_payload(&long);
+        assert!(truncated.starts_with(&"x".repeat(512)));
+        assert!(truncated.ends_with("…[truncated 88 chars omitted]"));
+    }
 
     #[test]
     fn startup_policy_preserves_first_run_but_silences_later_launches() {

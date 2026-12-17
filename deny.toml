@@ -28,6 +28,10 @@ allow = [
 #     distinct from our pinned windows 0.62; the skip-tree entry excludes its
 #     subtree from the duplicate check.
 [bans]
+multiple-versions = "deny"
+skip = [
+    { crate = "syn@2.0.119" },
+]
 skip-tree = [
     { name = "dirs-sys" },
 ]

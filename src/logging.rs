@@ -32,22 +32,33 @@ const LIVE_LOG_CAP: u64 = 1024 * 1024;
 fn open_live_log(live_path: &Path, preserve: bool) -> std::io::Result<(File, u64)> {
     let mut file = crate::winutil::open_verified_file(live_path, /*truncate=*/ !preserve)?;
     if preserve {
-        let boundary = format!(
-            "===== restarted via the Settings 'Restart app' action at {} =====\n",
-            now_rfc3339()
-        );
-        let existing = file.metadata()?.len();
-        if live_log_can_append(existing, boundary.len()) {
-            // Append only when the complete boundary fits. A partial marker is
-            // worse than no marker, and the cap never authorizes overwriting
-            // older diagnostics.
-            file.seek(SeekFrom::End(0))?;
-            file.write_all(boundary.as_bytes())?;
-            let _ = file.sync_all();
+        let existing = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+        if let Err(error) = append_restart_boundary(&mut file, existing) {
+            crate::crash_log_append(format!("restart log boundary was not written ({error})\n").as_bytes());
         }
     }
     let written = file.metadata().map(|meta| meta.len()).unwrap_or(0);
     Ok((file, written))
+}
+
+/// Appends the restart marker when it fits within `LIVE_LOG_CAP`. The marker is
+/// diagnostics only: a failed seek/write/sync leaves the preserved file open
+/// for new lines instead of failing the whole live-log open.
+fn append_restart_boundary(file: &mut File, existing: u64) -> std::io::Result<()> {
+    let boundary = format!(
+        "===== restarted via the Settings 'Restart app' action at {} =====\n",
+        now_rfc3339()
+    );
+    if !live_log_can_append(existing, boundary.len()) {
+        // Append only when the complete boundary fits. A partial marker is
+        // worse than no marker, and the cap never authorizes overwriting
+        // older diagnostics.
+        return Ok(());
+    }
+    file.seek(SeekFrom::End(0))?;
+    file.write_all(boundary.as_bytes())?;
+    let _ = file.sync_all();
+    Ok(())
 }
 
 pub fn init_logging(logs_dir: &Path, preserve: bool) {
@@ -354,6 +365,17 @@ mod tests {
         assert_eq!(written, original.len() as u64);
         drop(file);
         assert_eq!(std::fs::read(&live_path).unwrap(), original);
+    }
+
+    #[test]
+    fn restart_boundary_write_failure_is_reported_without_changing_the_file() {
+        let guard = TestDir::new("boundary-failure");
+        let live_path = guard.dir.join("log-Live.log");
+        std::fs::write(&live_path, "prior\n").unwrap();
+        let mut file = std::fs::OpenOptions::new().read(true).open(&live_path).unwrap();
+        assert!(append_restart_boundary(&mut file, 6).is_err());
+        drop(file);
+        assert_eq!(std::fs::read(&live_path).unwrap(), b"prior\n");
     }
 
     #[test]
