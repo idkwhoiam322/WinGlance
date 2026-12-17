@@ -53,8 +53,8 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::Controls::{
     DRAWITEMSTRUCT, NMHDR, NMTTDISPINFOW, ODS_SELECTED, SetScrollInfo, ShowScrollBar, TOOLTIPS_CLASSW, TTF_ABSOLUTE,
-    TTF_TRACK, TTM_ADDTOOLW, TTM_SETMAXTIPWIDTH, TTM_TRACKACTIVATE, TTM_TRACKPOSITION, TTN_GETDISPINFOW, TTS_ALWAYSTIP,
-    TTS_NOPREFIX, WM_MOUSELEAVE,
+    TTF_TRACK, TTM_ADDTOOLW, TTM_GETBUBBLESIZE, TTM_SETMAXTIPWIDTH, TTM_TRACKACTIVATE, TTM_TRACKPOSITION,
+    TTN_GETDISPINFOW, TTS_ALWAYSTIP, TTS_NOPREFIX, WM_MOUSELEAVE,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -185,6 +185,54 @@ const TRACK_TOOL_FLAGS: u32 = TTF_TRACK.0 | TTF_ABSOLUTE.0;
 /// client area, not a listbox row). Far outside the listbox row-id space so
 /// `(hwnd, u_id)` stays unambiguous within the one shared tooltip control.
 const NOW_PLAYING_TOOL_ID: usize = usize::MAX;
+
+/// Maximum tooltip width configured on the shared tooltip control.
+const TOOLTIP_MAX_TIP_WIDTH: i32 = 600;
+/// Gap kept between a clamped tooltip and its monitor work-area edges.
+const TOOLTIP_EDGE_MARGIN: i32 = 8;
+/// Offsets placing the tooltip below-right of the cursor before clamping.
+const TOOLTIP_CURSOR_OFFSET_X: i32 = 12;
+const TOOLTIP_CURSOR_OFFSET_Y: i32 = 20;
+
+/// Clamps a tooltip's top-left corner into a monitor work area, keeping an
+/// 8 px margin on every edge where the tooltip fits.
+fn clamp_tooltip_origin(cursor: POINT, width: i32, height: i32, work: RECT) -> POINT {
+    POINT {
+        x: (cursor.x + TOOLTIP_CURSOR_OFFSET_X)
+            .min(work.right - width - TOOLTIP_EDGE_MARGIN)
+            .max(work.left + TOOLTIP_EDGE_MARGIN),
+        y: (cursor.y + TOOLTIP_CURSOR_OFFSET_Y)
+            .min(work.bottom - height - TOOLTIP_EDGE_MARGIN)
+            .max(work.top + TOOLTIP_EDGE_MARGIN),
+    }
+}
+
+/// Conservative fallback dimensions for a tooltip when the control cannot
+/// report its real bubble size. Explicit newlines start new lines and long
+/// lines wrap at the control's configured max tip width; glyph width, line
+/// height and padding scale with DPI so the estimate does not under-report at
+/// 150%/200%.
+fn estimate_tooltip_size(text: &str, scale: f32) -> (i32, i32) {
+    let scale = scale.max(1.0);
+    let char_w = ((7.0 * scale).round() as i32).max(1);
+    let line_h = ((18.0 * scale).round() as i32).max(1);
+    let pad_x = ((16.0 * scale).round() as i32).max(0);
+    let pad_y = ((12.0 * scale).round() as i32).max(0);
+    let min_width = (60.0 * scale).round() as i32;
+    let chars_per_line = ((TOOLTIP_MAX_TIP_WIDTH - pad_x).max(char_w) / char_w).max(1) as usize;
+    let mut lines = 0usize;
+    let mut widest_chars = 0usize;
+    for line in text.split('\n') {
+        let chars = line.chars().count();
+        lines += chars.div_ceil(chars_per_line).max(1);
+        widest_chars = widest_chars.max(chars.min(chars_per_line));
+    }
+    let width = ((widest_chars as i32) * char_w + pad_x)
+        .max(min_width)
+        .min(TOOLTIP_MAX_TIP_WIDTH);
+    let height = (lines as i32) * line_h + pad_y;
+    (width.max(1), height.max(1))
+}
 
 /// Native TOOLINFOW layout (64-bit), for TTM_ADDTOOLW via SendMessageW.
 #[repr(C)]
@@ -1829,7 +1877,12 @@ impl MainWindowState {
         self.tooltip_ctrl = created.unwrap_or_default();
         if !self.tooltip_ctrl.0.is_null() {
             unsafe {
-                let _ = send_message(self.tooltip_ctrl, TTM_SETMAXTIPWIDTH, WPARAM(0), LPARAM(600));
+                let _ = send_message(
+                    self.tooltip_ctrl,
+                    TTM_SETMAXTIPWIDTH,
+                    WPARAM(0),
+                    LPARAM(TOOLTIP_MAX_TIP_WIDTH as isize),
+                );
             }
             self.sync_tooltips();
         }
@@ -2069,32 +2122,6 @@ impl MainWindowState {
             // control shows exactly this string, no TTN_GETDISPINFO
             // round-trip that could answer for a different tool.
             let text_ptr = MainWindowState::tooltip_text_buffer(&mut self.tooltip_text, text);
-            // Position below-right of the cursor, clamped to the nearest
-            // monitor's work area (TTF_ABSOLUTE coordinates are screen
-            // coordinates; the control does no clamping of its own).
-            let width = 320i32.max((text.len().min(120) as i32) * 6);
-            let height = 60i32;
-            let monitor = MonitorFromPoint(cursor_screen, MONITOR_DEFAULTTONEAREST);
-            let mut info = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            let clamped = if GetMonitorInfoW(monitor, &mut info).as_bool() {
-                let work = info.rcWork;
-                RECT {
-                    left: (cursor_screen.x + 12).min(work.right - width - 8).max(work.left + 8),
-                    top: (cursor_screen.y + 20).min(work.bottom - height - 8).max(work.top + 8),
-                    right: 0,
-                    bottom: 0,
-                }
-            } else {
-                RECT {
-                    left: cursor_screen.x + 12,
-                    top: cursor_screen.y + 20,
-                    right: 0,
-                    bottom: 0,
-                }
-            };
             // Activate (first show) or re-texture (already showing) the track
             // for our tool. The TOOLINFO must match the registered one on
             // (hwnd, u_id) AND flags; a mismatch silently fails to display.
@@ -2117,7 +2144,43 @@ impl MainWindowState {
             );
             self.tooltip_shown = true;
 
-            let packed = pack_signed_point_lparam(clamped.left, clamped.top);
+            // Ask the activated control for its real bubble size so edge
+            // clamping accounts for wrapped/multi-line text. Low word is the
+            // width, high word the height; zero means the control could not
+            // report it and the tested estimator stands in.
+            let measured = send_message(
+                self.tooltip_ctrl,
+                TTM_GETBUBBLESIZE,
+                WPARAM(0),
+                LPARAM(&mut tool as *mut _ as isize),
+            );
+            let packed_size = measured.0 as u32;
+            let measured_w = (packed_size & 0xFFFF) as i32;
+            let measured_h = ((packed_size >> 16) & 0xFFFF) as i32;
+            let (width, height) = if measured_w > 0 && measured_h > 0 {
+                (measured_w, measured_h)
+            } else {
+                let scale = GetDpiForWindow(self.hwnd).max(96) as f32 / 96.0;
+                estimate_tooltip_size(text, scale)
+            };
+
+            // Position below-right of the cursor, clamped to the nearest
+            // monitor's work area (TTF_ABSOLUTE coordinates are screen
+            // coordinates; the control does no clamping of its own).
+            let monitor = MonitorFromPoint(cursor_screen, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let origin = if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                clamp_tooltip_origin(cursor_screen, width, height, info.rcWork)
+            } else {
+                POINT {
+                    x: cursor_screen.x + TOOLTIP_CURSOR_OFFSET_X,
+                    y: cursor_screen.y + TOOLTIP_CURSOR_OFFSET_Y,
+                }
+            };
+            let packed = pack_signed_point_lparam(origin.x, origin.y);
             let _ = send_message(self.tooltip_ctrl, TTM_TRACKPOSITION, WPARAM(0), LPARAM(packed));
         }
     }
@@ -10196,6 +10259,68 @@ mod tests {
         let _ = MainWindowState::tooltip_text_buffer(&mut buffer, &short);
         assert_eq!(buffer.len(), 41);
         assert_eq!(String::from_utf16_lossy(&buffer[..40]), short);
+    }
+
+    #[test]
+    fn tooltip_fallback_estimator_wraps_long_and_multiline_text() {
+        let single = estimate_tooltip_size("A single line", 1.0);
+        let three = estimate_tooltip_size("One\nTwo\nThree", 1.0);
+        assert!(single.0 > 0 && single.1 > 0);
+        assert!(three.1 >= single.1 + 30, "each explicit newline adds a line");
+        let long = "x".repeat(500);
+        let wrapped = estimate_tooltip_size(&long, 1.0);
+        assert!(wrapped.0 <= TOOLTIP_MAX_TIP_WIDTH);
+        assert!(wrapped.1 > single.1, "a long line must wrap to multiple lines");
+        let longer = estimate_tooltip_size(&"x".repeat(1000), 1.0);
+        assert!(longer.1 > wrapped.1, "more wrapped lines need more height");
+        let scaled = estimate_tooltip_size("A single line", 2.0);
+        assert!(
+            scaled.0 >= single.0 && scaled.1 > single.1,
+            "DPI scaling must grow the estimate"
+        );
+        for text in ["", "Playing", "One\nTwo", &long] {
+            let (w, h) = estimate_tooltip_size(text, 1.5);
+            assert!(w > 0 && h > 0);
+        }
+    }
+
+    #[test]
+    fn tooltip_origin_clamps_against_all_work_area_edges() {
+        let work = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1040,
+        };
+        let detail = "A long history detail line that wraps after several words\nSecond line\nThird line";
+        let (width, height) = estimate_tooltip_size(detail, 1.5);
+        assert!(width > 0 && height > 0);
+        for cursor in [
+            POINT { x: -1920, y: 0 },
+            POINT { x: -1, y: 0 },
+            POINT { x: -1920, y: 1039 },
+            POINT { x: -1, y: 1039 },
+            POINT { x: -1, y: 1040 },
+            POINT { x: -960, y: 500 },
+        ] {
+            let origin = clamp_tooltip_origin(cursor, width, height, work);
+            assert!(
+                origin.x >= work.left + TOOLTIP_EDGE_MARGIN,
+                "left edge violated for cursor {cursor:?}: {origin:?}"
+            );
+            assert!(
+                origin.y >= work.top + TOOLTIP_EDGE_MARGIN,
+                "top edge violated for cursor {cursor:?}: {origin:?}"
+            );
+            assert!(
+                origin.x + width <= work.right - TOOLTIP_EDGE_MARGIN,
+                "right edge violated for cursor {cursor:?}: {origin:?}"
+            );
+            assert!(
+                origin.y + height <= work.bottom - TOOLTIP_EDGE_MARGIN,
+                "bottom edge violated for cursor {cursor:?}: {origin:?}"
+            );
+        }
     }
 
     #[test]
