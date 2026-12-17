@@ -359,6 +359,29 @@ const LIST_GAP: f32 = 8.0;
 const BOTTOM_GAP: f32 = 16.0;
 const SIDEBAR_W: f32 = 80.0;
 
+/// The Activity Position row's client-coordinate rectangle. Paint, hover and
+/// click all derive from this one helper so DPI rounding cannot make the
+/// clickable/hoverable band disagree with what is drawn.
+fn activity_position_rect(content_left: i32, client_w: i32, scale: f32, pad: i32) -> RECT {
+    let art = (ART_SIZE * scale).round() as i32;
+    let art_y = (ART_Y * scale) as i32;
+    let sep_y = art_y + art + (SEP_GAP * scale) as i32;
+    let hist_bottom = sep_y + ((HIST_GAP + HIST_H) * scale) as i32;
+    let pos_y = hist_bottom + (4.0 * scale) as i32;
+    RECT {
+        left: content_left + pad,
+        top: pos_y,
+        right: client_w - pad,
+        bottom: pos_y + (16.0 * scale) as i32,
+    }
+}
+
+/// Shared hit-test for the Activity Position row so hover and click accept
+/// exactly the same pixels (right/bottom edge conventions included).
+fn activity_position_hit(rect: &RECT, x: i32, y: i32) -> bool {
+    x >= rect.left && x < rect.right && y >= rect.top && y <= rect.bottom
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Pane {
     Activity,
@@ -3119,14 +3142,8 @@ impl MainWindowState {
             false,
         );
 
-        let pos_y = history_rect.bottom + (4.0 * scale) as i32;
+        let mut pos_rect = activity_position_rect(content_left, client_w, scale, pad);
         let pos_label = format!("Position: {}", position_label(&self.cfg()));
-        let mut pos_rect = RECT {
-            left: content_left + pad,
-            top: pos_y,
-            right: client_w - pad,
-            bottom: pos_y + (16.0 * scale) as i32,
-        };
         let pos_color = if self.position_hover {
             [0x99, 0x99, 0x99, 0xFF]
         } else {
@@ -7408,7 +7425,7 @@ unsafe fn dispatch_primary_click_message(
         return LRESULT(0);
     }
     if state.active_pane == Pane::Activity {
-        handle_activity_position_click(hwnd, state, y, scale);
+        handle_activity_position_click(hwnd, state, x, y, (sidebar_w, client_w, pad, scale));
     } else if state.active_pane == Pane::Settings {
         handle_settings_content_click(hwnd, state, x, y, (sidebar_w, client_w, pad, scale));
     }
@@ -7479,10 +7496,10 @@ fn focus_first_settings_target(
     }
 }
 
-fn handle_activity_position_click(hwnd: HWND, state: &mut MainWindowState, y: i32, scale: f32) {
-    let pos_y = ((ART_Y + ART_SIZE + SEP_GAP + HIST_GAP + HIST_H) * scale).round() as i32 + (4.0 * scale) as i32;
-    let pos_bottom = pos_y + (16.0 * scale) as i32;
-    if y >= pos_y && y <= pos_bottom {
+fn handle_activity_position_click(hwnd: HWND, state: &MainWindowState, x: i32, y: i32, geometry: (i32, i32, i32, f32)) {
+    let (sidebar_w, client_w, pad, scale) = geometry;
+    let pos_rect = activity_position_rect(sidebar_w, client_w, scale, pad);
+    if activity_position_hit(&pos_rect, x, y) {
         let _ = crate::positioner::open(hwnd, state.overlay_hwnd);
     }
 }
@@ -7625,21 +7642,10 @@ unsafe fn update_activity_position_hover(hwnd: HWND, state: &mut MainWindowState
     let sidebar_w = (SIDEBAR_W * scale).round() as i32;
     let pad = (PAD * scale) as i32;
     let (client_w, _) = client_size(hwnd);
-    let art = (ART_SIZE * scale).round() as i32;
-    let art_y = (ART_Y * scale) as i32;
-    let sep_y = art_y + art + (SEP_GAP * scale) as i32;
-    let hist_bottom = sep_y + ((HIST_GAP + HIST_H) * scale) as i32;
-    let pos_y = hist_bottom + (4.0 * scale) as i32;
-    let pos_bottom = pos_y + (16.0 * scale) as i32;
-    let over = x >= sidebar_w + pad && x < client_w - pad && y >= pos_y && y <= pos_bottom;
+    let pos_rect = activity_position_rect(sidebar_w, client_w, scale, pad);
+    let over = activity_position_hit(&pos_rect, x, y);
     if over != state.position_hover {
         state.position_hover = over;
-        let pos_rect = RECT {
-            left: sidebar_w + pad,
-            top: pos_y,
-            right: client_w - pad,
-            bottom: pos_bottom,
-        };
         state.invalidate_rect(&pos_rect);
     }
     track_main_mouse_leave(hwnd);
@@ -10320,6 +10326,38 @@ mod tests {
                 origin.y + height <= work.bottom - TOOLTIP_EDGE_MARGIN,
                 "bottom edge violated for cursor {cursor:?}: {origin:?}"
             );
+        }
+    }
+
+    #[test]
+    fn activity_position_rect_and_hit_test_agree_at_fractional_dpi_scales() {
+        let client_w = 1200;
+        for scale in [1.0f32, 1.1, 1.25, 1.3, 1.5, 2.0] {
+            let pad = (PAD * scale) as i32;
+            let sidebar_w = (SIDEBAR_W * scale).round() as i32;
+            let rect = activity_position_rect(sidebar_w, client_w, scale, pad);
+            assert_eq!(rect.left, sidebar_w + pad);
+            assert_eq!(rect.right, client_w - pad);
+            assert_eq!(rect.bottom - rect.top, (16.0 * scale) as i32);
+            // Top matches the paint/hover chain (per-term DPI scaling) rather
+            // than a single rounded sum of all constants.
+            let expected_top = (ART_Y * scale) as i32
+                + (ART_SIZE * scale).round() as i32
+                + (SEP_GAP * scale) as i32
+                + ((HIST_GAP + HIST_H) * scale) as i32
+                + (4.0 * scale) as i32;
+            assert_eq!(rect.top, expected_top, "scale {scale}");
+
+            let mid_y = (rect.top + rect.bottom) / 2;
+            assert!(activity_position_hit(&rect, rect.left, rect.top));
+            assert!(activity_position_hit(&rect, rect.right - 1, rect.bottom));
+            assert!(!activity_position_hit(&rect, rect.left - 1, mid_y));
+            assert!(
+                !activity_position_hit(&rect, rect.right, mid_y),
+                "x outside the row must never hit, even at matching y"
+            );
+            assert!(!activity_position_hit(&rect, rect.left + 1, rect.top - 1));
+            assert!(!activity_position_hit(&rect, rect.left + 1, rect.bottom + 1));
         }
     }
 
