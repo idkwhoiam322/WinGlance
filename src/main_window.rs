@@ -522,6 +522,7 @@ struct SettingsLayoutKey {
 /// handler activates a control by posting a synthetic `WM_LBUTTONDOWN` there,
 /// so it reuses the existing mouse click path verbatim. The list order
 /// (top-to-bottom, left-to-right within a row) is what Tab/arrows walk.
+#[derive(Clone, Copy)]
 struct SettingsFocus {
     row_index: usize,
     sub: SettingSub,
@@ -4513,28 +4514,46 @@ impl MainWindowState {
         out
     }
 
-    /// Moves the keyboard focus cursor onto `targets[idx]` and repaints the rows
-    /// that changed. The cursor reuses `settings_hover`, so the existing hover
-    /// highlight doubles as the focus ring — no separate paint path.
-    fn focus_settings_target(&mut self, targets: &[SettingsFocus], idx: usize, client_w: i32) {
-        let t = &targets[idx];
-        let new_hover = Some((t.row_index, t.sub));
+    /// Moves keyboard focus to one Settings control and keeps it on screen.
+    /// `target_cy` must be in client coordinates (already offset by the
+    /// current scroll), matching `settings_focus_targets`; recentering uses
+    /// the same delta math as manual keyboard navigation so focus never jumps
+    /// to a stale document position.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_settings_focus(
+        &mut self,
+        hwnd: HWND,
+        client_w: i32,
+        client_h: i32,
+        scale: f32,
+        row_index: usize,
+        sub: SettingSub,
+        target_cy: i32,
+    ) {
+        let new_hover = Some((row_index, sub));
         if new_hover != self.settings_hover {
             let old = self.settings_hover;
             self.settings_hover = new_hover;
             self.invalidate_hover_rows(client_w, old, new_hover);
         }
-        // Keep the focused control on screen: when it would fall outside the
-        // visible band, recenter it in the viewport. The scroll change repaints
-        // and keeps the native scrollbar in sync.
-        let (_, client_h) = client_size(self.hwnd);
-        let scale = unsafe { GetDpiForWindow(self.hwnd).max(96) } as f32 / 96.0;
         let row_h = (34.0 * scale) as i32;
-        let new_scroll = settings_focus_scroll_y(self.settings_scroll_y, t.cy, client_h, row_h);
+        let new_scroll = settings_focus_scroll_y(self.settings_scroll_y, target_cy, client_h, row_h);
         if new_scroll != self.settings_scroll_y {
             self.set_settings_scroll(new_scroll, client_w, client_h);
         }
-        raise_settings_focus_event(self.hwnd, new_hover);
+        raise_settings_focus_event(hwnd, new_hover);
+    }
+
+    /// Moves the keyboard focus cursor onto `targets[idx]` and repaints the rows
+    /// that changed. The cursor reuses `settings_hover`, so the existing hover
+    /// highlight doubles as the focus ring — no separate paint path.
+    fn focus_settings_target(&mut self, targets: &[SettingsFocus], idx: usize, client_w: i32) {
+        let Some(t) = targets.get(idx).copied() else {
+            return;
+        };
+        let (_, client_h) = client_size(self.hwnd);
+        let scale = unsafe { GetDpiForWindow(self.hwnd).max(96) } as f32 / 96.0;
+        self.apply_settings_focus(self.hwnd, client_w, client_h, scale, t.row_index, t.sub, t.cy);
     }
 
     /// Clamps the live Settings scroll offset to the reachable range, repaints
@@ -7284,19 +7303,10 @@ unsafe fn enter_settings_from_keyboard(hwnd: HWND, state: &mut MainWindowState, 
     state.apply_pane();
     crate::accessibility::raise_settings_structure_changed(hwnd, None);
     let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
-    let (client_w, _) = client_size(hwnd);
+    let (client_w, client_h) = client_size(hwnd);
     let sidebar_w = (SIDEBAR_W * scale).round() as i32;
     let pad = (PAD * scale) as i32;
-    let targets = state.settings_focus_targets(sidebar_w, client_w, pad, scale);
-    if let Some(first) = targets.first() {
-        let new_hover = Some((first.row_index, first.sub));
-        let old = state.settings_hover;
-        state.settings_hover = new_hover;
-        state.invalidate_hover_rows(client_w, old, new_hover);
-        raise_settings_focus_event(hwnd, new_hover);
-    }
-    let (client_w, client_h) = client_size(hwnd);
-    state.sync_settings_scroll(client_w, client_h);
+    focus_first_settings_target(hwnd, state, sidebar_w, client_w, client_h, pad, scale);
     state.invalidate();
 }
 
@@ -7424,6 +7434,7 @@ fn handle_sidebar_click(
     } else {
         None
     };
+    let (_, client_h) = client_size(hwnd);
     if y >= item0_y && y < item0_y + item_h {
         state.active_pane = Pane::Activity;
     } else if y >= item1_y && y < item1_y + item_h {
@@ -7436,7 +7447,7 @@ fn handle_sidebar_click(
         );
         debug!("switched to the {:?} pane", state.active_pane);
         if state.active_pane == Pane::Settings {
-            focus_first_settings_target(hwnd, state, sidebar_w, client_w, pad, scale);
+            focus_first_settings_target(hwnd, state, sidebar_w, client_w, client_h, pad, scale);
         }
         if state.active_pane == Pane::Activity {
             let old = state.settings_hover;
@@ -7457,16 +7468,14 @@ fn focus_first_settings_target(
     state: &mut MainWindowState,
     sidebar_w: i32,
     client_w: i32,
+    client_h: i32,
     pad: i32,
     scale: f32,
 ) {
+    state.sync_settings_scroll(client_w, client_h);
     let targets = state.settings_focus_targets(sidebar_w, client_w, pad, scale);
-    if let Some(first) = targets.first() {
-        let new_hover = Some((first.row_index, first.sub));
-        let old = state.settings_hover;
-        state.settings_hover = new_hover;
-        state.invalidate_hover_rows(client_w, old, new_hover);
-        raise_settings_focus_event(hwnd, new_hover);
+    if let Some(first) = targets.first().copied() {
+        state.apply_settings_focus(hwnd, client_w, client_h, scale, first.row_index, first.sub, first.cy);
     }
 }
 
@@ -8731,34 +8740,27 @@ fn focus_setting_at_body(hwnd: HWND, row_index: usize, sub: SettingSub) {
         return;
     }
     let state = unsafe { &mut *state };
-    let new_hover = Some((row_index, sub));
-    if new_hover == state.settings_hover {
-        return;
-    }
-    let old = state.settings_hover;
     let (client_w, client_h) = client_size(hwnd);
     let scale = unsafe { GetDpiForWindow(hwnd).max(96) } as f32 / 96.0;
     let sidebar_w = (SIDEBAR_W * scale).round() as i32;
     let pad = (PAD * scale) as i32;
+    // Clamp the live scroll offset before deriving targets, so a stale offset
+    // after a pane/resize change cannot make validation or recentering use
+    // coordinates from outside the reachable document range.
+    state.sync_settings_scroll(client_w, client_h);
     // Commit hover only when the pair exists in the live layout: a stale
     // provider snapshot (taken before a settings change removed the row) or
     // a crafted message must not leave hover pointing at a control that does
     // not exist. Mirrors the strict validation on the activate path.
     let targets = state.settings_focus_targets(sidebar_w, client_w, pad, scale);
-    let Some(target) = targets.iter().find(|t| t.row_index == row_index && t.sub == sub) else {
+    let Some(target) = targets
+        .iter()
+        .find(|t| t.row_index == row_index && t.sub == sub)
+        .copied()
+    else {
         return;
     };
-    state.settings_hover = new_hover;
-    // Recenter the focused control if it would fall outside the visible band
-    // (mirrors `focus_settings_target`).
-    let row_h = (34.0 * scale) as i32;
-    if target.cy < state.settings_scroll_y + row_h / 2 || target.cy > state.settings_scroll_y + client_h - row_h / 2 {
-        state.settings_scroll_y = target.cy - client_h / 2;
-        state.sync_settings_scroll(client_w, client_h);
-    }
-    state.invalidate_hover_rows(client_w, old, new_hover);
-    state.invalidate();
-    raise_settings_focus_event(hwnd, new_hover);
+    state.apply_settings_focus(hwnd, client_w, client_h, scale, target.row_index, target.sub, target.cy);
 }
 
 #[cfg(test)]
@@ -10427,6 +10429,85 @@ mod tests {
         // their document position by applying a delta to the existing scroll.
         assert_eq!(settings_focus_scroll_y(current, 8, client_h, row_h), 8);
         assert_eq!(settings_focus_scroll_y(current, 592, client_h, row_h), 592);
+    }
+
+    fn headless_main_window_state() -> MainWindowState {
+        MainWindowState::new(
+            Arc::new(RwLock::new(Config::default())),
+            EventQueue::default(),
+            HWND::default(),
+            HINSTANCE::default(),
+            {
+                let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+                tx
+            },
+            Arc::new(Mutex::new(ControlMailbox::default())),
+        )
+    }
+
+    #[test]
+    fn settings_body_focus_uses_client_coordinate_scroll_delta() {
+        let mut state = headless_main_window_state();
+        let client_w = 1000;
+        let client_h = 600;
+        let scale = 1.0f32;
+        state.settings_scroll_y = 300;
+
+        // Already inside the visible band: motion must not move the scroll,
+        // even though the document itself is scrolled.
+        state.apply_settings_focus(HWND::default(), client_w, client_h, scale, 2, SettingSub::None, 280);
+        assert_eq!(state.settings_hover, Some((2, SettingSub::None)));
+        assert_eq!(state.settings_scroll_y, 300);
+
+        // Near the top edge: recenter by a delta from the current scroll,
+        // never by assigning `target.cy - client_h / 2` directly.
+        state.apply_settings_focus(HWND::default(), client_w, client_h, scale, 3, SettingSub::None, 8);
+        assert_eq!(state.settings_hover, Some((3, SettingSub::None)));
+        assert_eq!(state.settings_scroll_y, 8);
+
+        // Near the bottom edge: recenter downward from the current scroll.
+        state.settings_scroll_y = 300;
+        state.apply_settings_focus(HWND::default(), client_w, client_h, scale, 4, SettingSub::None, 592);
+        assert_eq!(state.settings_hover, Some((4, SettingSub::None)));
+        assert_eq!(state.settings_scroll_y, 592);
+    }
+
+    #[test]
+    fn keyboard_settings_entry_recenters_first_target_from_nonzero_scroll() {
+        let mut state = headless_main_window_state();
+        state.active_pane = Pane::Activity;
+        let client_w = 1000;
+        let client_h = 600;
+        let scale = 1.0f32;
+        let sidebar_w = (SIDEBAR_W * scale).round() as i32;
+        let pad = (PAD * scale) as i32;
+        state.settings_scroll_y = 300;
+
+        // Simulate leaving Settings scrolled down and re-entering it from the
+        // keyboard: the first control's client y is above the viewport at the
+        // preserved offset, so focus must clamp back to the top of the pane.
+        let scrolled_first = state
+            .settings_focus_targets(sidebar_w, client_w, pad, scale)
+            .first()
+            .copied()
+            .expect("settings has focusable controls");
+        assert!(scrolled_first.cy < 0, "setup must put the first control offscreen");
+        focus_first_settings_target(HWND::default(), &mut state, sidebar_w, client_w, client_h, pad, scale);
+        assert_eq!(
+            state.settings_hover,
+            Some((scrolled_first.row_index, scrolled_first.sub))
+        );
+        assert_eq!(state.settings_scroll_y, 0);
+        let focused = state
+            .settings_focus_targets(sidebar_w, client_w, pad, scale)
+            .into_iter()
+            .find(|t| t.row_index == scrolled_first.row_index && t.sub == scrolled_first.sub)
+            .expect("focused control still laid out");
+        assert!(
+            focused.cy >= 0 && focused.cy < client_h,
+            "focused first control must be on screen after entry, cy={}",
+            focused.cy
+        );
     }
 
     #[test]
