@@ -442,7 +442,7 @@ impl SaveFailKind {
 }
 
 /// Settings rows: section headers with label-left / control-right card rows.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum SettingId {
     Notifications,
     Duration,
@@ -5755,6 +5755,42 @@ fn show_tray_note(hwnd: HWND, title: &str, text: &str, flags: NOTIFY_ICON_INFOTI
     }
 }
 
+/// Pure mapping from a tray-menu command id to the same Settings row/action
+/// the pane click path executes, so tray-originated changes run the shared
+/// validation, repaint and UIA notification tail. Open and Quit are tray-only
+/// commands and map to None; the menu handler keeps them separate.
+fn tray_setting_action(command: usize, display_count: usize) -> Option<(SettingId, SettingAction)> {
+    match command {
+        MENU_PREVIEW_NOTIFY_ID => Some((SettingId::ShowSample, SettingAction::ShowSample)),
+        MENU_NOTIFY_ID => Some((SettingId::Notifications, SettingAction::ToggleNotifications)),
+        MENU_AUTOSTART_ID => Some((SettingId::StartOnLogin, SettingAction::ToggleStartOnLogin)),
+        MENU_CLOSE_TRAY_ID => Some((SettingId::CloseToTray, SettingAction::ToggleCloseToTray)),
+        MENU_DURATION_2S => Some((SettingId::Duration, SettingAction::SetDuration(2000))),
+        MENU_DURATION_3S => Some((SettingId::Duration, SettingAction::SetDuration(3000))),
+        MENU_DURATION_5S => Some((SettingId::Duration, SettingAction::SetDuration(5000))),
+        MENU_DURATION_10S => Some((SettingId::Duration, SettingAction::SetDuration(10000))),
+        MENU_DURATION_CUSTOM => Some((SettingId::Duration, SettingAction::CustomDuration)),
+        MENU_MONITOR_ACTIVE => Some((SettingId::Monitor, SettingAction::SetMonitor(MonitorMode::ActiveWindow))),
+        MENU_MONITOR_PRIMARY => Some((SettingId::Monitor, SettingAction::SetMonitor(MonitorMode::Primary))),
+        MENU_LAYOUT_EXPANDED => Some((SettingId::Layout, SettingAction::SetLayout(LayoutMode::Expanded))),
+        MENU_LAYOUT_COMPACT => Some((SettingId::Layout, SettingAction::SetLayout(LayoutMode::Compact))),
+        MENU_LAYOUT_AUTO => Some((SettingId::Layout, SettingAction::SetLayout(LayoutMode::Auto))),
+        MENU_LAYOUT_PERSISTENT_COMPACT => Some((
+            SettingId::Layout,
+            SettingAction::SetLayout(LayoutMode::PersistentCompact),
+        )),
+        _ if command >= MENU_MONITOR_DISPLAY_BASE
+            && command < MENU_MONITOR_DISPLAY_BASE.saturating_add(display_count) =>
+        {
+            Some((
+                SettingId::Monitor,
+                SettingAction::SetMonitor(MonitorMode::Index((command - MENU_MONITOR_DISPLAY_BASE) as u32)),
+            ))
+        }
+        _ => None,
+    }
+}
+
 fn show_tray_menu(hwnd: HWND) {
     debug!("tray menu opened");
     // Modal-borrow discipline: the menu is built from an immutable read whose borrow
@@ -6020,40 +6056,10 @@ fn show_tray_menu(hwnd: HWND) {
                 let _ = DestroyMenu(menu);
                 return;
             }
-            let state = &mut *live_ptr;
             match command {
-                MENU_OPEN_ID => state.show_window(),
-                // Show the pill now with the current track (or the sample
-                // when nothing has played this session), dismissing after
-                // the configured duration — the same path the settings
-                // "Preview the notification" button uses.
-                MENU_PREVIEW_NOTIFY_ID => show_sample(state.overlay_hwnd),
-                MENU_NOTIFY_ID => {
-                    let new_value = !state.cfg().behavior.notifications_enabled;
-                    // Flip the overlay first; persist only when the toggle
-                    // reaches it, so the config and the pill can never desync.
-                    if post_message(state.overlay_hwnd, TOGGLE_MSG, WPARAM(0), LPARAM(0)).is_err() {
-                        error!("posting the notifications toggle to the overlay failed");
-                    } else {
-                        state.mutate_config(|cfg| cfg.behavior.notifications_enabled = new_value);
-                        push_control(
-                            &state.control_mailbox,
-                            &state.control_tx,
-                            ControlCommand::SetNotificationsEnabled(new_value),
-                        );
-                    }
-                }
-                MENU_AUTOSTART_ID => {
-                    let new_value = !state.cfg().behavior.start_on_login;
-                    state.toggle_autostart(new_value);
-                }
-                MENU_CLOSE_TRAY_ID => {
-                    let new_value = !state.cfg().behavior.close_to_tray;
-                    state.mutate_config(|cfg| cfg.behavior.close_to_tray = new_value);
-                    info!(
-                        "close to tray {} (tray menu)",
-                        if new_value { "enabled" } else { "disabled" }
-                    );
+                MENU_OPEN_ID => {
+                    let state = &mut *live_ptr;
+                    state.show_window();
                 }
                 MENU_QUIT_ID => {
                     info!("quit requested from the tray menu");
@@ -6066,63 +6072,26 @@ fn show_tray_menu(hwnd: HWND) {
                     crate::duration_dialog::close_if_open();
                     let _ = DestroyWindow(hwnd);
                 }
-                MENU_DURATION_2S => {
-                    state.mutate_config(|cfg| cfg.overlay.duration_ms = 2000);
-                    state.push_effective_duration();
-                }
-                MENU_DURATION_3S => {
-                    state.mutate_config(|cfg| cfg.overlay.duration_ms = 3000);
-                    state.push_effective_duration();
-                }
-                MENU_DURATION_5S => {
-                    state.mutate_config(|cfg| cfg.overlay.duration_ms = 5000);
-                    state.push_effective_duration();
-                }
-                MENU_DURATION_10S => {
-                    state.mutate_config(|cfg| cfg.overlay.duration_ms = 10000);
-                    state.push_effective_duration();
-                }
-                // Custom duration opens a modal dialog so an arbitrary value
-                // can be entered; the change is applied the same way as the
-                // presets, via the overlay message. The dialog runs its own
-                // modal loop, so this frame's re-fetched borrow must not be
-                // live across it either: capture what it needs, run the
-                // dialog, then fetch once more to apply.
-                MENU_DURATION_CUSTOM => {
-                    let current_ms = state.cfg().overlay.duration_ms;
-                    let chosen = crate::duration_dialog::show_duration_dialog(hwnd, current_ms);
-                    let state_ptr = window_state::<MainWindowState>(hwnd);
-                    if !state_ptr.is_null() {
-                        let state = &mut *state_ptr;
-                        if let Some(duration) = chosen {
-                            state.mutate_config(|cfg| cfg.overlay.duration_ms = duration);
-                            state.push_effective_duration();
-                            info!("custom overlay duration set to {duration} ms");
+                _ => {
+                    if let Some((id, action)) = tray_setting_action(command, displays.len()) {
+                        // Route through the Settings executor so tray toggles
+                        // and choices raise the same UIA events and invalidate
+                        // the same controls as a click in the pane. Only the
+                        // menu dismissal below stays tray-specific. Resolve
+                        // the row through a short shared borrow: the executor
+                        // re-fetches the state and may run a modal dialog.
+                        let row = settings_row_bounds(&*live_ptr, hwnd, id);
+                        if let Some((row_index, rect)) = row {
+                            let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+                            perform_setting_action(hwnd, id, row_index, &rect, action, scale);
+                        } else {
+                            warn!(
+                                "tray setting action {} skipped: its Settings row is not laid out",
+                                setting_label(id)
+                            );
                         }
                     }
                 }
-                MENU_MONITOR_ACTIVE => state.apply_monitor(MonitorMode::ActiveWindow),
-                MENU_MONITOR_PRIMARY => state.apply_monitor(MonitorMode::Primary),
-                _ if command >= MENU_MONITOR_DISPLAY_BASE && command < MENU_MONITOR_DISPLAY_BASE + displays.len() => {
-                    state.apply_monitor(MonitorMode::Index((command - MENU_MONITOR_DISPLAY_BASE) as u32));
-                }
-                MENU_LAYOUT_EXPANDED => {
-                    state.mutate_config(|cfg| cfg.overlay.layout = LayoutMode::Expanded);
-                    set_layout(state.overlay_hwnd, LayoutMode::Expanded);
-                }
-                MENU_LAYOUT_COMPACT => {
-                    state.mutate_config(|cfg| cfg.overlay.layout = LayoutMode::Compact);
-                    set_layout(state.overlay_hwnd, LayoutMode::Compact);
-                }
-                MENU_LAYOUT_AUTO => {
-                    state.mutate_config(|cfg| cfg.overlay.layout = LayoutMode::Auto);
-                    set_layout(state.overlay_hwnd, LayoutMode::Auto);
-                }
-                MENU_LAYOUT_PERSISTENT_COMPACT => {
-                    state.mutate_config(|cfg| cfg.overlay.layout = LayoutMode::PersistentCompact);
-                    set_layout(state.overlay_hwnd, LayoutMode::PersistentCompact);
-                }
-                _ => {}
             }
         }
         // After the modal menu loop, flush the queue with a no-op message so
@@ -6176,7 +6145,7 @@ fn setting_sub_click_point(id: SettingId, sub: SettingSub, rect: &RECT, scale: f
 /// Semantic action produced by the pure Settings hit-test. Geometry is
 /// resolved before any config/Win32 work begins, so the executor below is a
 /// narrow impure shell rather than a second hit-test state machine.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum SettingAction {
     ToggleNotifications,
     ToggleStartOnLogin,
@@ -6206,6 +6175,7 @@ enum SettingAction {
     AdjustPosition,
     ShowSample,
     CycleMonitor,
+    SetMonitor(MonitorMode),
     OpenLogs,
     CopyLogs,
     OpenConfig,
@@ -6676,6 +6646,10 @@ fn perform_setting_action(hwnd: HWND, id: SettingId, row_index: usize, rect: &RE
             let displays = enumerate_displays_cached();
             let next = next_monitor_mode(state.cfg().overlay.monitor, displays.len());
             state.apply_monitor(next);
+            state.invalidate();
+        }
+        SettingAction::SetMonitor(mode) => {
+            state.apply_monitor(mode);
             state.invalidate();
         }
         SettingAction::OpenLogs => {
@@ -8601,7 +8575,7 @@ fn settings_children_from(state: &MainWindowState, hwnd: HWND) -> Vec<crate::acc
 /// layout, or None when the row is not laid out. Used to raise name-changed
 /// events from the async picker-result paths, where the click-time row is
 /// no longer in scope.
-fn settings_row_index(state: &MainWindowState, hwnd: HWND, id: SettingId) -> Option<usize> {
+fn settings_row_bounds(state: &MainWindowState, hwnd: HWND, id: SettingId) -> Option<(usize, RECT)> {
     let scale = unsafe { GetDpiForWindow(hwnd).max(96) } as f32 / 96.0;
     let (client_w, _) = client_size(hwnd);
     let sidebar_w = (SIDEBAR_W * scale).round() as i32;
@@ -8611,14 +8585,18 @@ fn settings_row_index(state: &MainWindowState, hwnd: HWND, id: SettingId) -> Opt
         .settings_items(sidebar_w, client_w, pad, scale, state.settings_scroll_y)
         .items
     {
-        if let SettingsItem::Row { id: item_id, .. } = item {
+        if let SettingsItem::Row { id: item_id, rect } = item {
             if *item_id == id {
-                return Some(row_index);
+                return Some((row_index, *rect));
             }
             row_index += 1;
         }
     }
     None
+}
+
+fn settings_row_index(state: &MainWindowState, hwnd: HWND, id: SettingId) -> Option<usize> {
+    settings_row_bounds(state, hwnd, id).map(|(row_index, _)| row_index)
 }
 
 /// Raises the UIA focus-changed event for the Settings control the keyboard
@@ -8819,6 +8797,79 @@ mod tests {
                 "fixed tray id {id} intrudes into the display-entry range starting at {MENU_MONITOR_DISPLAY_BASE}"
             );
         }
+    }
+
+    #[test]
+    fn tray_setting_commands_map_to_shared_settings_actions() {
+        // Every tray command that changes a setting must resolve to the same
+        // SettingId/SettingAction that the Settings pane dispatches, so the
+        // tray handler can reuse perform_setting_action's validation and UIA
+        // notification tail. Open and Quit stay tray-only commands.
+        assert_eq!(tray_setting_action(MENU_OPEN_ID, 4), None);
+        assert_eq!(tray_setting_action(MENU_QUIT_ID, 4), None);
+        assert_eq!(
+            tray_setting_action(MENU_PREVIEW_NOTIFY_ID, 4),
+            Some((SettingId::ShowSample, SettingAction::ShowSample))
+        );
+        assert_eq!(
+            tray_setting_action(MENU_NOTIFY_ID, 4),
+            Some((SettingId::Notifications, SettingAction::ToggleNotifications))
+        );
+        assert_eq!(
+            tray_setting_action(MENU_AUTOSTART_ID, 4),
+            Some((SettingId::StartOnLogin, SettingAction::ToggleStartOnLogin))
+        );
+        assert_eq!(
+            tray_setting_action(MENU_CLOSE_TRAY_ID, 4),
+            Some((SettingId::CloseToTray, SettingAction::ToggleCloseToTray))
+        );
+        for (command, expected) in [
+            (MENU_DURATION_2S, 2000),
+            (MENU_DURATION_3S, 3000),
+            (MENU_DURATION_5S, 5000),
+            (MENU_DURATION_10S, 10000),
+        ] {
+            assert_eq!(
+                tray_setting_action(command, 4),
+                Some((SettingId::Duration, SettingAction::SetDuration(expected)))
+            );
+        }
+        assert_eq!(
+            tray_setting_action(MENU_DURATION_CUSTOM, 4),
+            Some((SettingId::Duration, SettingAction::CustomDuration))
+        );
+        assert_eq!(
+            tray_setting_action(MENU_MONITOR_ACTIVE, 4),
+            Some((SettingId::Monitor, SettingAction::SetMonitor(MonitorMode::ActiveWindow)))
+        );
+        assert_eq!(
+            tray_setting_action(MENU_MONITOR_PRIMARY, 4),
+            Some((SettingId::Monitor, SettingAction::SetMonitor(MonitorMode::Primary)))
+        );
+        for (command, mode) in [
+            (MENU_LAYOUT_EXPANDED, LayoutMode::Expanded),
+            (MENU_LAYOUT_COMPACT, LayoutMode::Compact),
+            (MENU_LAYOUT_AUTO, LayoutMode::Auto),
+            (MENU_LAYOUT_PERSISTENT_COMPACT, LayoutMode::PersistentCompact),
+        ] {
+            assert_eq!(
+                tray_setting_action(command, 4),
+                Some((SettingId::Layout, SettingAction::SetLayout(mode)))
+            );
+        }
+        // Display entries resolve only inside the live display count; a
+        // command past the last enumerated display is ignored rather than
+        // selecting a nonexistent monitor index.
+        assert_eq!(
+            tray_setting_action(MENU_MONITOR_DISPLAY_BASE, 2),
+            Some((SettingId::Monitor, SettingAction::SetMonitor(MonitorMode::Index(0))))
+        );
+        assert_eq!(
+            tray_setting_action(MENU_MONITOR_DISPLAY_BASE + 1, 2),
+            Some((SettingId::Monitor, SettingAction::SetMonitor(MonitorMode::Index(1))))
+        );
+        assert_eq!(tray_setting_action(MENU_MONITOR_DISPLAY_BASE + 2, 2), None);
+        assert_eq!(tray_setting_action(MENU_MONITOR_DISPLAY_BASE, 0), None);
     }
 
     #[test]
