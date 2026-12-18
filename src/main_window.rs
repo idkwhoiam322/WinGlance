@@ -4,7 +4,7 @@ use crate::events::{
     COMPACT_POSITION_MSG, MEDIA_EVENT_MSG, MediaEvent, POSITION_MSG, PlaybackState, RESTART_RESULT_MSG, SourceIdentity,
     TOGGLE_MSG, TrackInfo, media_event_into_owned,
 };
-use crate::gdi::{FontProvider, draw_string};
+use crate::gdi::{FontProvider, draw_string, string_width};
 use crate::localtime::{format_hms, local_now};
 use crate::overlay::{
     EventQueue, OverlayPos, enumerate_displays_cached, invalidate_display_cache, preview_settings_change,
@@ -16,8 +16,9 @@ use crate::process_picker;
 use crate::process_picker::{AUTO_SOURCES_RESULT_MSG, PICKER_RESULT_MSG, PINNED_SOURCE_RESULT_MSG};
 use crate::smtc::{ControlCommand, ControlMailbox, Signal};
 use crate::winapi::{
-    create_dib_section, create_font, delete_object, global_free, invalidate_rect, is_window, kill_timer, post_message,
-    select_object, send_message, set_clipboard_data, set_timer, set_window_pos, shell_execute, track_popup_menu,
+    create_dib_section, create_font, delete_object, global_free, insert_menu_item, invalidate_rect, is_window,
+    kill_timer, menu_item_count, post_message, select_object, send_message, set_clipboard_data, set_menu_info,
+    set_timer, set_window_pos, set_window_theme, shell_execute, track_popup_menu,
 };
 use crate::winutil::{StateClaim, release_window_state, set_window_state, wide, window_state};
 use anyhow::{Context, Result};
@@ -34,10 +35,11 @@ use windows::Win32::Foundation::{COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRES
 use windows::Win32::Graphics::Dwm::{DWMWA_CAPTION_COLOR, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BeginPaint, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOWFRAME, COLOR_WINDOWTEXT,
-    CreateCompatibleDC, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DeleteDC, EndPaint,
-    FF_DONTCARE, FillRect, FrameRect, GetMonitorInfoW, GetStockObject, GetSysColor, HBITMAP, HBRUSH, HDC, HFONT,
-    HGDIOBJ, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SYS_COLOR_INDEX,
+    CLIP_DEFAULT_PRECIS, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_INFOBK, COLOR_INFOTEXT,
+    COLOR_MENU, COLOR_MENUTEXT, COLOR_WINDOWFRAME, COLOR_WINDOWTEXT, CreateCompatibleDC, CreateSolidBrush,
+    DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DeleteDC, EndPaint, FF_DONTCARE, FillRect, FrameRect,
+    GetMonitorInfoW, GetStockObject, GetSysColor, GetSysColorBrush, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SYS_COLOR_INDEX,
     ScreenToClient, SetBkColor, SetTextColor,
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
@@ -52,9 +54,10 @@ use windows::Win32::UI::Accessibility::{
     UiaRaiseAutomationPropertyChangedEvent, UiaReturnRawElementProvider, UiaRootObjectId,
 };
 use windows::Win32::UI::Controls::{
-    DRAWITEMSTRUCT, NMHDR, NMTTDISPINFOW, ODS_SELECTED, SetScrollInfo, ShowScrollBar, TOOLTIPS_CLASSW, TTF_ABSOLUTE,
-    TTF_TRACK, TTM_ADDTOOLW, TTM_GETBUBBLESIZE, TTM_SETMAXTIPWIDTH, TTM_TRACKACTIVATE, TTM_TRACKPOSITION,
-    TTN_GETDISPINFOW, TTS_ALWAYSTIP, TTS_NOPREFIX, WM_MOUSELEAVE,
+    DRAWITEMSTRUCT, MEASUREITEMSTRUCT, NMHDR, NMTTDISPINFOW, ODS_CHECKED, ODS_DISABLED, ODS_GRAYED, ODS_SELECTED,
+    ODT_MENU, SetScrollInfo, ShowScrollBar, TOOLTIPS_CLASSW, TTF_ABSOLUTE, TTF_TRACK, TTM_ADDTOOLW, TTM_GETBUBBLESIZE,
+    TTM_SETMAXTIPWIDTH, TTM_SETTIPBKCOLOR, TTM_SETTIPTEXTCOLOR, TTM_TRACKACTIVATE, TTM_TRACKPOSITION, TTN_GETDISPINFOW,
+    TTS_ALWAYSTIP, TTS_NOPREFIX, WM_MOUSELEAVE,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -67,19 +70,21 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CREATESTRUCTW, CreatePopupMenu, DefWindowProcW, DestroyMenu, DestroyWindow, GetClientRect,
-    GetCursorPos, GetForegroundWindow, HICON, HMENU, HWND_TOP, IDI_APPLICATION, IsWindowVisible, IsZoomed,
-    LB_ADDSTRING, LB_DELETESTRING, LB_GETCOUNT, LB_GETITEMRECT, LB_GETTOPINDEX, LB_INSERTSTRING, LB_ITEMFROMPOINT,
-    LB_SETITEMHEIGHT, LB_SETTOPINDEX, LBS_HASSTRINGS, LBS_NOINTEGRALHEIGHT, LBS_OWNERDRAWFIXED, LoadIconW,
-    MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MessageBoxW,
+    CREATESTRUCTW, CreatePopupMenu, DefWindowProcW, DestroyMenu, DestroyWindow, GetClientRect, GetCursorPos,
+    GetForegroundWindow, HICON, HMENU, HWND_TOP, IDI_APPLICATION, IsWindowVisible, IsZoomed, LB_ADDSTRING,
+    LB_DELETESTRING, LB_GETCOUNT, LB_GETITEMRECT, LB_GETTOPINDEX, LB_INSERTSTRING, LB_ITEMFROMPOINT, LB_SETITEMHEIGHT,
+    LB_SETTOPINDEX, LBS_HASSTRINGS, LBS_NOINTEGRALHEIGHT, LBS_OWNERDRAWFIXED, LoadIconW, MB_ICONINFORMATION, MB_OK,
+    MENU_ITEM_STATE, MENUINFO, MENUITEMINFOW, MFS_CHECKED, MFS_DISABLED, MFS_ENABLED, MFT_OWNERDRAW, MIIM_DATA,
+    MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING, MIIM_SUBMENU, MIM_APPLYTOSUBMENUS, MIM_BACKGROUND, MessageBoxW,
     PostQuitMessage, RegisterWindowMessageW, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP,
     SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT, SCROLLBAR_COMMAND, SCROLLINFO, SIF_PAGE, SIF_POS, SIF_RANGE,
     SW_HIDE, SW_SHOW, SW_SHOWMAXIMIZED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
     ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_CREATE,
     WM_CTLCOLORLISTBOX, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DRAWITEM, WM_ENDSESSION, WM_GETOBJECT,
-    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_NOTIFY,
-    WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETFONT, WM_SETREDRAW, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WM_VSCROLL,
-    WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE, WS_VSCROLL, WindowFromPoint,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MEASUREITEM, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
+    WM_NCDESTROY, WM_NOTIFY, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETFONT, WM_SETREDRAW, WM_SETTINGCHANGE, WM_SIZE,
+    WM_TIMER, WM_VSCROLL, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+    WS_VSCROLL, WindowFromPoint,
 };
 use windows::core::{BSTR, PCWSTR, PWSTR};
 
@@ -106,8 +111,17 @@ const TRAY_ID: u32 = 1;
 const TRAY_TIP_FALLBACK: &str = "WinGlance media overlay";
 /// `NOTIFYICONDATAW.szTip` holds 128 UTF-16 units, including the terminator.
 const TRAY_TIP_MAX_CHARS: usize = 127;
-/// The disabled tray-menu header is a glance, not a detail view.
+/// Per-line UTF-16 cap for the two-line track card at the top of the tray
+/// menu; the menu measure pass also caps the card's pixel width.
 const TRAY_MENU_HEADER_MAX_CHARS: usize = 100;
+/// Logical pixel sizes for the owner-drawn tray menu and its track card.
+const TRAY_MENU_ITEM_PX: f32 = 14.0;
+const TRAY_MENU_CARD_TITLE_PX: f32 = 14.0;
+const TRAY_MENU_CARD_DETAIL_PX: f32 = 12.0;
+/// Cap for the card's measured text width: Windows adds its own menu padding
+/// on top of owner-drawn item widths, so bounding the card text here keeps a
+/// long title from stretching the whole popup menu.
+const TRAY_MENU_CARD_MAX_TEXT_WIDTH: f32 = 260.0;
 const MENU_OPEN_ID: usize = 1001;
 const MENU_PREVIEW_NOTIFY_ID: usize = 1029;
 const MENU_NOTIFY_ID: usize = 1002;
@@ -1901,6 +1915,7 @@ impl MainWindowState {
         }
         self.tooltip_ctrl = created.unwrap_or_default();
         if !self.tooltip_ctrl.0.is_null() {
+            self.apply_history_tooltip_theme();
             unsafe {
                 let _ = send_message(
                     self.tooltip_ctrl,
@@ -1910,6 +1925,35 @@ impl MainWindowState {
                 );
             }
             self.sync_tooltips();
+        }
+    }
+
+    /// Applies the dark Settings palette (or the system info colors under a
+    /// high-contrast theme) to the history-row hover tooltip only. Visual
+    /// styles are turned off on that control alone so the system tooltip
+    /// theme does not override the colors; other tooltips are untouched.
+    fn apply_history_tooltip_theme(&self) {
+        if self.tooltip_ctrl.0.is_null() {
+            return;
+        }
+        // Empty strings, not null: null means "use the current app/id list".
+        let empty = wide("");
+        unsafe {
+            if let Err(error) = set_window_theme(self.tooltip_ctrl, PCWSTR(empty.as_ptr()), PCWSTR(empty.as_ptr())) {
+                debug!("history tooltip visual styles could not be disabled: {error}");
+            }
+        }
+        let colors = self.settings_colors;
+        let (bg, fg) = if colors.high_contrast {
+            (sys_color_rgba(COLOR_INFOBK), sys_color_rgba(COLOR_INFOTEXT))
+        } else {
+            (colors.surface, colors.text)
+        };
+        let bg = colorref(bg[0], bg[1], bg[2]);
+        let fg = colorref(fg[0], fg[1], fg[2]);
+        unsafe {
+            let _ = send_message(self.tooltip_ctrl, TTM_SETTIPBKCOLOR, WPARAM(bg.0 as usize), LPARAM(0));
+            let _ = send_message(self.tooltip_ctrl, TTM_SETTIPTEXTCOLOR, WPARAM(fg.0 as usize), LPARAM(0));
         }
     }
     /// Shows or hides the pane-owned child windows (history listbox and its
@@ -2300,6 +2344,9 @@ impl MainWindowState {
         // settings surface — a hardcoded dark fill left them as near-black
         // islands under a light high-contrast theme.
         self.settings_small_fill_brush = solid(colors.small_fill);
+        // The history tooltip must follow the same theme change (for example
+        // toggling high contrast) without a restart.
+        self.apply_history_tooltip_theme();
     }
 
     /// Pushes the effective pill duration to the overlay: the
@@ -4726,6 +4773,190 @@ impl MainWindowState {
         }
     }
 
+    /// Owner-draw painter for the tray popup menu: the compact two-line track
+    /// card, regular/disabled rows with a checkmark gutter, and flat
+    /// separators. Normal runs use the Settings palette; under high contrast
+    /// the system menu/highlight colors take over so the OS accessibility
+    /// pairing is preserved.
+    fn draw_tray_menu_item(&self, item: &DRAWITEMSTRUCT) {
+        if item.itemData == 0 {
+            return;
+        }
+        let entry = unsafe { &*(item.itemData as *const TrayMenuEntry) };
+        let hdc = item.hDC;
+        let colors = self.settings_colors;
+        let hc = colors.high_contrast;
+        let metrics = TrayMenuMetrics::for_window(self.hwnd, &self.fonts);
+        let system_brush = |index: SYS_COLOR_INDEX| unsafe { GetSysColorBrush(index) };
+        let menu_bg_brush = if hc {
+            system_brush(COLOR_MENU)
+        } else {
+            self.settings_surface_brush.get()
+        };
+        unsafe {
+            let _ = FillRect(hdc, &item.rcItem, menu_bg_brush);
+        }
+
+        match entry.kind {
+            TrayMenuKind::HeaderCard => {
+                if !hc {
+                    unsafe {
+                        let _ = FillRect(hdc, &item.rcItem, self.settings_small_fill_brush.get());
+                    }
+                }
+                let text_left = item.rcItem.left + metrics.card_pad_x;
+                let text_right = item.rcItem.right - metrics.card_pad_x;
+                if text_right <= text_left {
+                    return;
+                }
+                let title_top = item.rcItem.top + metrics.card_pad_v;
+                let mut title_rect = RECT {
+                    left: text_left,
+                    top: title_top,
+                    right: text_right,
+                    bottom: title_top + metrics.card_title_h,
+                };
+                let title_color = if hc {
+                    sys_color_rgba(COLOR_MENUTEXT)
+                } else {
+                    colors.text
+                };
+                draw_string(
+                    &self.fonts,
+                    hdc,
+                    &entry.first,
+                    &mut title_rect,
+                    metrics.card_title_px,
+                    title_color,
+                    true,
+                    false,
+                );
+                if !entry.second.is_empty() {
+                    let detail_top = title_rect.bottom + metrics.card_gap;
+                    let mut detail_rect = RECT {
+                        left: text_left,
+                        top: detail_top,
+                        right: text_right,
+                        bottom: detail_top + metrics.card_detail_h,
+                    };
+                    let detail_color = if hc {
+                        sys_color_rgba(COLOR_MENUTEXT)
+                    } else {
+                        colors.muted
+                    };
+                    draw_string(
+                        &self.fonts,
+                        hdc,
+                        &entry.second,
+                        &mut detail_rect,
+                        metrics.card_detail_px,
+                        detail_color,
+                        false,
+                        false,
+                    );
+                }
+            }
+            TrayMenuKind::Item => {
+                let selected = (item.itemState.0 & ODS_SELECTED.0) != 0;
+                let disabled = (item.itemState.0 & (ODS_DISABLED.0 | ODS_GRAYED.0)) != 0;
+                let checked = (item.itemState.0 & ODS_CHECKED.0) != 0;
+                if selected && !disabled {
+                    let highlight_brush = if hc {
+                        system_brush(COLOR_HIGHLIGHT)
+                    } else {
+                        self.settings_hover_brush.get()
+                    };
+                    unsafe {
+                        let _ = FillRect(hdc, &item.rcItem, highlight_brush);
+                    }
+                }
+                let text_color = if hc {
+                    if disabled {
+                        sys_color_rgba(COLOR_GRAYTEXT)
+                    } else if selected {
+                        sys_color_rgba(COLOR_HIGHLIGHTTEXT)
+                    } else {
+                        sys_color_rgba(COLOR_MENUTEXT)
+                    }
+                } else if disabled {
+                    colors.faint
+                } else {
+                    colors.text
+                };
+                if checked {
+                    let mut check_rect = RECT {
+                        left: item.rcItem.left + metrics.item_pad_x,
+                        right: item.rcItem.left + metrics.item_pad_x + metrics.check_gutter,
+                        top: item.rcItem.top,
+                        bottom: item.rcItem.bottom,
+                    };
+                    let check_color = if hc {
+                        if selected {
+                            sys_color_rgba(COLOR_HIGHLIGHTTEXT)
+                        } else {
+                            sys_color_rgba(COLOR_MENUTEXT)
+                        }
+                    } else if disabled {
+                        colors.faint
+                    } else {
+                        self.accent_color
+                    };
+                    draw_string(
+                        &self.fonts,
+                        hdc,
+                        "✓",
+                        &mut check_rect,
+                        metrics.check_px,
+                        check_color,
+                        true,
+                        true,
+                    );
+                }
+                let arrow_gutter = if entry.has_submenu { metrics.arrow_gutter } else { 0 };
+                let text_left = item.rcItem.left + metrics.item_pad_x + metrics.check_gutter;
+                let text_right = item.rcItem.right - metrics.item_pad_x - arrow_gutter;
+                if text_right > text_left {
+                    let mut text_rect = RECT {
+                        left: text_left,
+                        top: item.rcItem.top,
+                        right: text_right,
+                        bottom: item.rcItem.bottom,
+                    };
+                    draw_string(
+                        &self.fonts,
+                        hdc,
+                        &entry.first,
+                        &mut text_rect,
+                        metrics.item_px,
+                        text_color,
+                        false,
+                        false,
+                    );
+                }
+            }
+            TrayMenuKind::Separator => {
+                let line_brush = if hc {
+                    system_brush(COLOR_GRAYTEXT)
+                } else {
+                    self.settings_border_brush.get()
+                };
+                let y = item.rcItem.top + (item.rcItem.bottom - item.rcItem.top) / 2;
+                let thickness = metrics.scale.round().max(1.0) as i32;
+                let line = RECT {
+                    left: item.rcItem.left + metrics.item_pad_x,
+                    top: y,
+                    right: item.rcItem.right - metrics.item_pad_x,
+                    bottom: y + thickness,
+                };
+                if line.right > line.left {
+                    unsafe {
+                        let _ = FillRect(hdc, &line, line_brush);
+                    }
+                }
+            }
+        }
+    }
+
     fn on_destroy(&mut self) {
         info!("main window destroyed; app quitting");
         remove_tray_icon(self.hwnd);
@@ -5691,13 +5922,313 @@ fn tray_tip_for(current: Option<&CurrentActivity>) -> String {
     }
 }
 
-/// The disabled header at the top of the tray menu. `None` when no track is
-/// known, so the menu keeps its usual shape until media appears.
-fn tray_menu_header(current: Option<&CurrentActivity>) -> Option<String> {
-    let line = tray_now_playing_line(current)?;
-    // A menu treats `&` as the accelerator marker; doubling it shows the
-    // literal character instead of underlining the next one.
-    Some(truncate_utf16(&line, TRAY_MENU_HEADER_MAX_CHARS).replace('&', "&&"))
+/// The tray menu's two-line track-info card: state + title on the first
+/// line, then artist, source/app and duration (reported fields only).
+#[derive(Debug, PartialEq, Eq)]
+struct TrayMenuCard {
+    title: String,
+    detail: String,
+}
+
+/// Builds the tray-menu track card. `None` when no track title is known, so
+/// the menu keeps its usual shape until media appears. `title` and `detail`
+/// are plain text (drawn with `DT_NOPREFIX`, so `&` needs no escaping) and
+/// each capped independently.
+fn tray_menu_card(current: Option<&CurrentActivity>) -> Option<TrayMenuCard> {
+    let current = current?;
+    let title = single_line(&current.track.title);
+    if title.is_empty() {
+        return None;
+    }
+    let state = match current.state {
+        PlaybackState::Playing | PlaybackState::NowPlaying => "Playing",
+        PlaybackState::Paused => "Paused",
+        PlaybackState::Stopped => "Stopped",
+    };
+    let title = truncate_utf16(&format!("{state}: {title}"), TRAY_MENU_HEADER_MAX_CHARS);
+    let artist = single_line(&current.track.artist);
+    let source = single_line(&current.track.source_app);
+    let duration = current.track.duration_secs.map(crate::events::format_duration_secs);
+    let mut detail_parts: Vec<&str> = Vec::new();
+    if !artist.is_empty() {
+        detail_parts.push(&artist);
+    }
+    if !source.is_empty() {
+        detail_parts.push(&source);
+    }
+    if let Some(duration) = &duration {
+        detail_parts.push(duration);
+    }
+    let detail = truncate_utf16(&detail_parts.join(" · "), TRAY_MENU_HEADER_MAX_CHARS);
+    Some(TrayMenuCard { title, detail })
+}
+
+/// How an owner-drawn tray-menu row is painted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrayMenuKind {
+    HeaderCard,
+    Item,
+    Separator,
+}
+
+/// Stable per-item payload stored in `MENUITEMINFOW.dwItemData` and read back
+/// from `MEASUREITEMSTRUCT.itemData` / `DRAWITEMSTRUCT.itemData` during the
+/// modal `TrackPopupMenu` loop. The pointers live in `TrayMenuBuilder`'s boxed
+/// list, which outlives the menu handle.
+struct TrayMenuEntry {
+    kind: TrayMenuKind,
+    first: String,
+    second: String,
+    has_submenu: bool,
+}
+
+impl TrayMenuEntry {
+    /// Text exposed to the native menu machinery for assistive technology
+    /// even though `WM_DRAWITEM` paints the row.
+    fn accessible_label(&self) -> String {
+        if self.second.is_empty() {
+            self.first.clone()
+        } else {
+            format!("{} — {}", self.first, self.second)
+        }
+    }
+}
+
+/// Logical measurements for the tray menu at the window DPI. Measuring and
+/// drawing both read this one struct so line heights, gutters and the card
+/// width cap cannot drift apart.
+#[derive(Clone, Copy)]
+struct TrayMenuMetrics {
+    scale: f32,
+    item_px: i32,
+    item_h: i32,
+    item_pad_x: i32,
+    check_px: i32,
+    check_gutter: i32,
+    arrow_gutter: i32,
+    card_title_px: i32,
+    card_title_h: i32,
+    card_detail_px: i32,
+    card_detail_h: i32,
+    card_pad_x: i32,
+    card_pad_v: i32,
+    card_gap: i32,
+    card_max_text_w: i32,
+    separator_h: i32,
+}
+
+impl TrayMenuMetrics {
+    fn for_window(hwnd: HWND, fonts: &FontProvider) -> Self {
+        let scale = unsafe { GetDpiForWindow(hwnd).max(96) } as f32 / 96.0;
+        let scaled = |value: f32| (value * scale).round() as i32;
+        let item_px = scaled(TRAY_MENU_ITEM_PX).max(1);
+        let card_title_px = scaled(TRAY_MENU_CARD_TITLE_PX).max(1);
+        let card_detail_px = scaled(TRAY_MENU_CARD_DETAIL_PX).max(1);
+        let (_, item_tm) = fonts.font_for(item_px, false);
+        let (_, title_tm) = fonts.font_for(card_title_px, true);
+        let (_, detail_tm) = fonts.font_for(card_detail_px, false);
+        let item_pad_v = scaled(4.0).max(1);
+        Self {
+            scale,
+            item_px,
+            item_h: item_tm.max(item_px) + item_pad_v * 2,
+            item_pad_x: scaled(10.0).max(2),
+            check_px: scaled(13.0).max(1),
+            check_gutter: scaled(22.0).max(1),
+            arrow_gutter: scaled(20.0).max(1),
+            card_title_px,
+            card_title_h: title_tm.max(card_title_px),
+            card_detail_px,
+            card_detail_h: detail_tm.max(card_detail_px),
+            card_pad_x: scaled(12.0).max(2),
+            card_pad_v: scaled(7.0).max(1),
+            card_gap: scaled(2.0).max(1),
+            card_max_text_w: scaled(TRAY_MENU_CARD_MAX_TEXT_WIDTH).max(1),
+            separator_h: scaled(9.0).max(5),
+        }
+    }
+}
+
+/// RAII wrapper for a popup menu being built; disarmed once the handle is
+/// attached to a parent menu, which then owns its destruction.
+struct TrayPopupMenu(HMENU);
+
+impl TrayPopupMenu {
+    fn new() -> Option<Self> {
+        unsafe { CreatePopupMenu() }.ok().map(Self)
+    }
+
+    fn handle(&self) -> HMENU {
+        self.0
+    }
+
+    fn disarm(mut self) {
+        self.0 = HMENU::default();
+    }
+}
+
+impl Drop for TrayPopupMenu {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            unsafe {
+                let _ = DestroyMenu(self.0);
+            }
+        }
+    }
+}
+
+/// Applies the dark (or high-contrast system) background brush to one popup
+/// menu and, through `MIM_APPLYTOSUBMENUS`, any of its submenus.
+fn apply_tray_menu_info(menu: HMENU, brush: HBRUSH) {
+    let info = MENUINFO {
+        cbSize: std::mem::size_of::<MENUINFO>() as u32,
+        fMask: MIM_BACKGROUND | MIM_APPLYTOSUBMENUS,
+        hbrBack: brush,
+        ..Default::default()
+    };
+    if let Err(error) = unsafe { set_menu_info(menu, &info) } {
+        debug!("tray menu background brush could not be applied: {error}");
+    }
+}
+
+/// Boxed so each descriptor keeps a stable address in `dwItemData` while the
+/// vector grows; clippy's `vec_box` would otherwise suggest flattening it.
+#[allow(clippy::vec_box)]
+type TrayMenuEntries = Vec<Box<TrayMenuEntry>>;
+
+/// Builds owner-drawn menu rows and keeps each row's descriptor boxed at a
+/// stable address for the lifetime of the menu. Once an insertion fails,
+/// `ok` turns false and later rows become no-ops so the caller can destroy the
+/// partially built menu.
+struct TrayMenuBuilder<'a> {
+    entries: &'a mut TrayMenuEntries,
+    ok: bool,
+}
+
+impl<'a> TrayMenuBuilder<'a> {
+    fn new(entries: &'a mut TrayMenuEntries) -> Self {
+        Self { entries, ok: true }
+    }
+
+    fn push(&mut self, menu: HMENU, id: usize, state: MENU_ITEM_STATE, submenu: Option<HMENU>, entry: TrayMenuEntry) {
+        if !self.ok {
+            return;
+        }
+        let mut boxed = Box::new(entry);
+        let label = boxed.accessible_label();
+        let label_wide = wide(&label);
+        let mut mask = MIIM_FTYPE | MIIM_ID | MIIM_STATE | MIIM_DATA;
+        if !label.is_empty() {
+            mask |= MIIM_STRING;
+        }
+        if submenu.is_some() {
+            mask |= MIIM_SUBMENU;
+        }
+        let info = MENUITEMINFOW {
+            cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+            fMask: mask,
+            fType: MFT_OWNERDRAW,
+            fState: state,
+            wID: id as u32,
+            hSubMenu: submenu.unwrap_or_default(),
+            dwItemData: (&mut *boxed as *mut TrayMenuEntry) as usize,
+            dwTypeData: if label.is_empty() {
+                PWSTR::null()
+            } else {
+                PWSTR(label_wide.as_ptr() as *mut u16)
+            },
+            ..Default::default()
+        };
+        let position = unsafe { menu_item_count(menu) }.max(0) as u32;
+        if let Err(error) = unsafe { insert_menu_item(menu, position, &info) } {
+            debug!("tray menu item insertion failed: {error}");
+            self.ok = false;
+            return;
+        }
+        self.entries.push(boxed);
+    }
+
+    fn item(&mut self, menu: HMENU, id: usize, checked: bool, label: impl Into<String>) {
+        self.push(
+            menu,
+            id,
+            if checked { MFS_CHECKED } else { MFS_ENABLED },
+            None,
+            TrayMenuEntry {
+                kind: TrayMenuKind::Item,
+                first: label.into(),
+                second: String::new(),
+                has_submenu: false,
+            },
+        );
+    }
+
+    fn disabled(&mut self, menu: HMENU, label: impl Into<String>) {
+        self.push(
+            menu,
+            0,
+            MFS_DISABLED,
+            None,
+            TrayMenuEntry {
+                kind: TrayMenuKind::Item,
+                first: label.into(),
+                second: String::new(),
+                has_submenu: false,
+            },
+        );
+    }
+
+    fn separator(&mut self, menu: HMENU) {
+        self.push(
+            menu,
+            0,
+            MFS_DISABLED,
+            None,
+            TrayMenuEntry {
+                kind: TrayMenuKind::Separator,
+                first: String::new(),
+                second: String::new(),
+                has_submenu: false,
+            },
+        );
+    }
+
+    fn header_card(&mut self, menu: HMENU, card: &TrayMenuCard) {
+        self.push(
+            menu,
+            0,
+            MFS_DISABLED,
+            None,
+            TrayMenuEntry {
+                kind: TrayMenuKind::HeaderCard,
+                first: card.title.clone(),
+                second: card.detail.clone(),
+                has_submenu: false,
+            },
+        );
+    }
+
+    fn attach_submenu(&mut self, menu: HMENU, label: &str, submenu: TrayPopupMenu) {
+        if !self.ok {
+            return;
+        }
+        let submenu_handle = submenu.handle();
+        self.push(
+            menu,
+            0,
+            MFS_ENABLED,
+            Some(submenu_handle),
+            TrayMenuEntry {
+                kind: TrayMenuKind::Item,
+                first: label.to_string(),
+                second: String::new(),
+                has_submenu: true,
+            },
+        );
+        if self.ok {
+            submenu.disarm();
+        }
+    }
 }
 
 /// Shared "state: title — artist" line for the tooltip and menu header.
@@ -5836,232 +6367,186 @@ fn show_tray_menu(hwnd: HWND) {
         return;
     }
     let state = unsafe { &*state_ptr };
-    let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
+    let colors = state.settings_colors;
+    let hc = colors.high_contrast;
+    let menu_rgb = if hc { sys_color_rgba(COLOR_MENU) } else { colors.surface };
+    let menu_brush = OwnedBrush::new(unsafe { CreateSolidBrush(colorref(menu_rgb[0], menu_rgb[1], menu_rgb[2])) });
+    if menu_brush.get().0.is_null() {
+        return;
+    }
+    let mut entries: TrayMenuEntries = Vec::new();
+    let Some(menu) = TrayPopupMenu::new() else {
         return;
     };
-    let open_flags = MF_STRING;
-    let mut notify_flags = MF_STRING;
-    if state.cfg().behavior.notifications_enabled {
-        notify_flags |= MF_CHECKED;
+    apply_tray_menu_info(menu.handle(), menu_brush.get());
+    let mut builder = TrayMenuBuilder::new(&mut entries);
+    if let Some(card) = tray_menu_card(state.current.as_ref()) {
+        // A disabled, greyed entry: it reports the current track but is not a
+        // command, so it carries no menu id.
+        builder.header_card(menu.handle(), &card);
+        builder.separator(menu.handle());
     }
-    let mut autostart_flags = MF_STRING;
-    if state.cfg().behavior.start_on_login {
-        autostart_flags |= MF_CHECKED;
-    }
-    let mut close_tray_flags = MF_STRING;
-    if state.cfg().behavior.close_to_tray {
-        close_tray_flags |= MF_CHECKED;
-    }
-    unsafe {
-        if let Some(header) = tray_menu_header(state.current.as_ref()) {
-            // A disabled, greyed entry: it reports the current track but is
-            // not a command, so it carries no menu id.
-            let _ = AppendMenuW(
-                menu,
-                MF_STRING | MF_DISABLED | MF_GRAYED,
-                0,
-                PCWSTR(wide(&header).as_ptr()),
-            );
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        }
-        let _ = AppendMenuW(menu, open_flags, MENU_OPEN_ID, PCWSTR(wide("Open WinGlance").as_ptr()));
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING,
-            MENU_PREVIEW_NOTIFY_ID,
-            PCWSTR(wide("Preview Notification").as_ptr()),
-        );
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(
-            menu,
-            notify_flags,
-            MENU_NOTIFY_ID,
-            PCWSTR(wide("Toggle notifications").as_ptr()),
-        );
-        let _ = AppendMenuW(
-            menu,
-            autostart_flags,
-            MENU_AUTOSTART_ID,
-            PCWSTR(wide("Start with Windows").as_ptr()),
-        );
-        let _ = AppendMenuW(
-            menu,
-            close_tray_flags,
-            MENU_CLOSE_TRAY_ID,
-            PCWSTR(wide("Close window to tray").as_ptr()),
-        );
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        // Monitor submenu: which display the pill is placed on. The display
-        // entries mirror the current enumeration (Display 1 is index 0), so
-        // the checkmarks line up with what the overlay resolves at placement.
-        let Ok(monitor_menu) = CreatePopupMenu() else {
-            let _ = DestroyMenu(menu);
-            return;
-        };
-        // Snapshot the configured mode (Copy type) so the read guard is
-        // released before the TrackPopupMenu loop below, which calls
-        // mutate_config on selection.
-        let monitor_mode = state.cfg().overlay.monitor;
-        let displays = enumerate_displays_cached();
-        let monitor_flags = |mode: MonitorMode| {
-            if monitor_mode == mode {
-                MF_STRING | MF_CHECKED
+    builder.item(menu.handle(), MENU_OPEN_ID, false, "Open WinGlance");
+    builder.item(menu.handle(), MENU_PREVIEW_NOTIFY_ID, false, "Preview track pill");
+    builder.separator(menu.handle());
+    builder.item(
+        menu.handle(),
+        MENU_NOTIFY_ID,
+        state.cfg().behavior.notifications_enabled,
+        "Toggle track pills",
+    );
+    builder.item(
+        menu.handle(),
+        MENU_AUTOSTART_ID,
+        state.cfg().behavior.start_on_login,
+        "Start with Windows",
+    );
+    builder.item(
+        menu.handle(),
+        MENU_CLOSE_TRAY_ID,
+        state.cfg().behavior.close_to_tray,
+        "Close window to tray",
+    );
+    builder.separator(menu.handle());
+    // Monitor submenu: which display the pill is placed on. The display
+    // entries mirror the current enumeration (Display 1 is index 0), so the
+    // checkmarks line up with what the overlay resolves at placement.
+    let Some(monitor_menu) = TrayPopupMenu::new() else {
+        return;
+    };
+    apply_tray_menu_info(monitor_menu.handle(), menu_brush.get());
+    // Snapshot the configured mode (Copy type) so the read guard is
+    // released before the TrackPopupMenu loop below, which calls
+    // mutate_config on selection.
+    let monitor_mode = state.cfg().overlay.monitor;
+    let displays = enumerate_displays_cached();
+    builder.item(
+        monitor_menu.handle(),
+        MENU_MONITOR_ACTIVE,
+        monitor_mode == MonitorMode::ActiveWindow,
+        "Active window",
+    );
+    builder.item(
+        monitor_menu.handle(),
+        MENU_MONITOR_PRIMARY,
+        monitor_mode == MonitorMode::Primary,
+        "Primary",
+    );
+    if !displays.is_empty() {
+        builder.separator(monitor_menu.handle());
+        for (i, display) in displays.iter().enumerate() {
+            let label = if display.primary {
+                format!("Display {} (primary)", i + 1)
             } else {
-                MF_STRING
-            }
-        };
-        let _ = AppendMenuW(
-            monitor_menu,
-            monitor_flags(MonitorMode::ActiveWindow),
-            MENU_MONITOR_ACTIVE,
-            PCWSTR(wide("Active window").as_ptr()),
-        );
-        let _ = AppendMenuW(
-            monitor_menu,
-            monitor_flags(MonitorMode::Primary),
-            MENU_MONITOR_PRIMARY,
-            PCWSTR(wide("Primary").as_ptr()),
-        );
-        if !displays.is_empty() {
-            let _ = AppendMenuW(monitor_menu, MF_SEPARATOR, 0, PCWSTR::null());
-            for (i, display) in displays.iter().enumerate() {
-                let label = if display.primary {
-                    format!("Display {} (primary)", i + 1)
-                } else {
-                    format!("Display {}", i + 1)
-                };
-                let label_wide = wide(&label);
-                let flags = if monitor_mode == MonitorMode::Index(i as u32) {
-                    MF_STRING | MF_CHECKED
-                } else {
-                    MF_STRING
-                };
-                let _ = AppendMenuW(
-                    monitor_menu,
-                    flags,
-                    MENU_MONITOR_DISPLAY_BASE + i,
-                    PCWSTR(label_wide.as_ptr()),
-                );
-            }
-        }
-        let _ = AppendMenuW(
-            menu,
-            MF_POPUP,
-            monitor_menu.0 as usize,
-            PCWSTR(wide("Monitor").as_ptr()),
-        );
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        // Duration submenu
-        let Ok(duration_menu) = CreatePopupMenu() else {
-            let _ = DestroyMenu(menu);
-            return;
-        };
-        let current_ms = state.cfg().overlay.duration_ms;
-        let presets: [(u64, usize, &str); 4] = [
-            (2, MENU_DURATION_2S, "2 seconds"),
-            (3, MENU_DURATION_3S, "3 seconds"),
-            (5, MENU_DURATION_5S, "5 seconds"),
-            (10, MENU_DURATION_10S, "10 seconds"),
-        ];
-        // Preset membership compares milliseconds exactly: a 2999 ms custom
-        // value must not light up the "2 seconds" checkmark.
-        let is_preset = presets.iter().any(|(s, _, _)| current_ms == s * 1000);
-        for (secs, id, label) in presets {
-            let flags = if current_ms == secs * 1000 {
-                MF_STRING | MF_CHECKED
-            } else {
-                MF_STRING
+                format!("Display {}", i + 1)
             };
-            let _ = AppendMenuW(duration_menu, flags, id, PCWSTR(wide(label).as_ptr()));
+            builder.item(
+                monitor_menu.handle(),
+                MENU_MONITOR_DISPLAY_BASE + i,
+                monitor_mode == MonitorMode::Index(i as u32),
+                label,
+            );
         }
-        // Always-available custom duration: plain "Custom" when a preset is
-        // active, checked "Custom (Xs)" when the value is outside the presets.
-        // Both open the input dialog.
-        let custom_label = if is_preset {
-            "Custom".to_string()
-        } else {
-            format!("Custom ({})", format_duration_label(current_ms))
-        };
-        let _ = AppendMenuW(
-            duration_menu,
-            if is_preset { MF_STRING } else { MF_STRING | MF_CHECKED },
-            MENU_DURATION_CUSTOM,
-            PCWSTR(wide(&custom_label).as_ptr()),
-        );
-        // Truth about what the pill actually applies: while
-        // `respect_system_message_duration` is on, the effective duration is
-        // the larger of the chosen value and the system message-duration
-        // preference, so the menu can check "2 seconds" while the pill stays
-        // up for 5. A grayed info line surfaces the effective value when it
-        // differs, so the presets never read as silently broken.
-        {
-            let cfg = state.cfg();
-            if cfg.overlay.respect_system_message_duration {
-                let effective = crate::config::effective_display_duration(
-                    cfg.overlay.duration_ms,
-                    crate::winutil::system_preferences().message_duration_ms,
-                    true,
-                );
-                if effective > cfg.overlay.duration_ms {
-                    let label = format!("Currently applied: {} (system)", format_duration_label(effective));
-                    let _ = AppendMenuW(
-                        duration_menu,
-                        MF_STRING | MF_DISABLED | MF_GRAYED,
-                        0,
-                        PCWSTR(wide(&label).as_ptr()),
-                    );
-                }
+    }
+    builder.attach_submenu(menu.handle(), "Monitor", monitor_menu);
+    if !builder.ok {
+        return;
+    }
+    builder.separator(menu.handle());
+    // Duration submenu
+    let Some(duration_menu) = TrayPopupMenu::new() else {
+        return;
+    };
+    apply_tray_menu_info(duration_menu.handle(), menu_brush.get());
+    let current_ms = state.cfg().overlay.duration_ms;
+    let presets: [(u64, usize, &str); 4] = [
+        (2, MENU_DURATION_2S, "2 seconds"),
+        (3, MENU_DURATION_3S, "3 seconds"),
+        (5, MENU_DURATION_5S, "5 seconds"),
+        (10, MENU_DURATION_10S, "10 seconds"),
+    ];
+    // Preset membership compares milliseconds exactly: a 2999 ms custom
+    // value must not light up the "2 seconds" checkmark.
+    let is_preset = presets.iter().any(|(s, _, _)| current_ms == s * 1000);
+    for (secs, id, label) in presets {
+        builder.item(duration_menu.handle(), id, current_ms == secs * 1000, label);
+    }
+    // Always-available custom duration: plain "Custom" when a preset is
+    // active, checked "Custom (Xs)" when the value is outside the presets.
+    // Both open the input dialog.
+    let custom_label = if is_preset {
+        "Custom".to_string()
+    } else {
+        format!("Custom ({})", format_duration_label(current_ms))
+    };
+    builder.item(duration_menu.handle(), MENU_DURATION_CUSTOM, !is_preset, custom_label);
+    // Truth about what the pill actually applies: while
+    // `respect_system_message_duration` is on, the effective duration is
+    // the larger of the chosen value and the system message-duration
+    // preference, so the menu can check "2 seconds" while the pill stays
+    // up for 5. A grayed info line surfaces the effective value when it
+    // differs, so the presets never read as silently broken.
+    {
+        let cfg = state.cfg();
+        if cfg.overlay.respect_system_message_duration {
+            let effective = crate::config::effective_display_duration(
+                cfg.overlay.duration_ms,
+                crate::winutil::system_preferences().message_duration_ms,
+                true,
+            );
+            if effective > cfg.overlay.duration_ms {
+                let label = format!("Currently applied: {} (system)", format_duration_label(effective));
+                builder.disabled(duration_menu.handle(), label);
             }
         }
-        let _ = AppendMenuW(
-            menu,
-            MF_POPUP,
-            duration_menu.0 as usize,
-            PCWSTR(wide("Duration").as_ptr()),
-        );
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        // Layout submenu: which pill layout is used. The current mode carries
-        // the checkmark; Auto additionally resolves per-foreground at runtime.
-        let Ok(layout_menu) = CreatePopupMenu() else {
-            let _ = DestroyMenu(menu);
-            return;
-        };
-        let layout_mode = state.cfg().overlay.layout;
-        let layout_flags = |mode: LayoutMode| {
-            if layout_mode == mode {
-                MF_STRING | MF_CHECKED
-            } else {
-                MF_STRING
-            }
-        };
-        let _ = AppendMenuW(
-            layout_menu,
-            layout_flags(LayoutMode::Expanded),
-            MENU_LAYOUT_EXPANDED,
-            PCWSTR(wide("Expanded").as_ptr()),
-        );
-        let _ = AppendMenuW(
-            layout_menu,
-            layout_flags(LayoutMode::Compact),
-            MENU_LAYOUT_COMPACT,
-            PCWSTR(wide("Compact").as_ptr()),
-        );
-        let _ = AppendMenuW(
-            layout_menu,
-            layout_flags(LayoutMode::Auto),
-            MENU_LAYOUT_AUTO,
-            PCWSTR(wide("Auto").as_ptr()),
-        );
-        let _ = AppendMenuW(
-            layout_menu,
-            layout_flags(LayoutMode::PersistentCompact),
-            MENU_LAYOUT_PERSISTENT_COMPACT,
-            PCWSTR(wide("Persistent Compact").as_ptr()),
-        );
-        let _ = AppendMenuW(menu, MF_POPUP, layout_menu.0 as usize, PCWSTR(wide("Layout").as_ptr()));
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT_ID, PCWSTR(wide("Quit").as_ptr()));
+    }
+    builder.attach_submenu(menu.handle(), "Duration", duration_menu);
+    if !builder.ok {
+        return;
+    }
+    builder.separator(menu.handle());
+    // Layout submenu: which pill layout is used. The current mode carries
+    // the checkmark; Auto additionally resolves per-foreground at runtime.
+    let Some(layout_menu) = TrayPopupMenu::new() else {
+        return;
+    };
+    apply_tray_menu_info(layout_menu.handle(), menu_brush.get());
+    let layout_mode = state.cfg().overlay.layout;
+    builder.item(
+        layout_menu.handle(),
+        MENU_LAYOUT_EXPANDED,
+        layout_mode == LayoutMode::Expanded,
+        "Expanded",
+    );
+    builder.item(
+        layout_menu.handle(),
+        MENU_LAYOUT_COMPACT,
+        layout_mode == LayoutMode::Compact,
+        "Compact",
+    );
+    builder.item(
+        layout_menu.handle(),
+        MENU_LAYOUT_AUTO,
+        layout_mode == LayoutMode::Auto,
+        "Auto",
+    );
+    builder.item(
+        layout_menu.handle(),
+        MENU_LAYOUT_PERSISTENT_COMPACT,
+        layout_mode == LayoutMode::PersistentCompact,
+        "Persistent Compact",
+    );
+    builder.attach_submenu(menu.handle(), "Layout", layout_menu);
+    if !builder.ok {
+        return;
+    }
+    builder.separator(menu.handle());
+    builder.item(menu.handle(), MENU_QUIT_ID, false, "Quit");
+    if !builder.ok {
+        return;
+    }
 
+    unsafe {
         let mut point = POINT::default();
         if GetCursorPos(&mut point).is_ok() {
             // The owner must be the foreground window before TrackPopupMenu,
@@ -6069,7 +6554,7 @@ fn show_tray_menu(hwnd: HWND) {
             // it or presses Esc (documented Shell_NotifyIcon requirement).
             let _ = SetForegroundWindow(hwnd);
             let command = track_popup_menu(
-                menu,
+                menu.handle(),
                 TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
                 point.x,
                 point.y,
@@ -6085,7 +6570,6 @@ fn show_tray_menu(hwnd: HWND) {
             let live_ptr = window_state::<MainWindowState>(hwnd);
             if live_ptr.is_null() {
                 let _ = post_message(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
-                let _ = DestroyMenu(menu);
                 return;
             }
             match command {
@@ -6129,7 +6613,6 @@ fn show_tray_menu(hwnd: HWND) {
         // After the modal menu loop, flush the queue with a no-op message so
         // the popup fully tears down when it was dismissed by clicking away.
         let _ = post_message(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
-        let _ = DestroyMenu(menu);
     }
 }
 
@@ -6918,7 +7401,9 @@ unsafe fn window_proc_body(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
         WM_LBUTTONDOWN => dispatch_primary_click_message(hwnd, message, wparam, lparam, state_ptr),
         WM_SETTINGS_ACTIVATE_MSG => dispatch_settings_activate_message(hwnd, message, wparam, lparam, state_ptr),
         WM_MOUSEMOVE | WM_MOUSELEAVE => dispatch_pointer_hover_message(hwnd, message, wparam, lparam, state_ptr),
-        WM_CTLCOLORLISTBOX | WM_DRAWITEM => dispatch_owner_draw_message(hwnd, message, wparam, lparam, state_ptr),
+        WM_CTLCOLORLISTBOX | WM_DRAWITEM | WM_MEASUREITEM => {
+            dispatch_owner_draw_message(hwnd, message, wparam, lparam, state_ptr)
+        }
         MEDIA_EVENT_MSG
         | RESTART_RESULT_MSG
         | POSITION_MSG
@@ -7720,10 +8205,56 @@ unsafe fn dispatch_owner_draw_message(
             SetBkColor(hdc, colorref(0, 0, 0));
             LRESULT(GetStockObject(windows::Win32::Graphics::Gdi::BLACK_BRUSH).0 as isize)
         }
+        WM_MEASUREITEM => {
+            if lparam.0 != 0 && !state_ptr.is_null() {
+                let measure = &mut *(lparam.0 as *mut MEASUREITEMSTRUCT);
+                if measure.CtlType == ODT_MENU && measure.itemData != 0 {
+                    let entry = &*(measure.itemData as *const TrayMenuEntry);
+                    let fonts = &(*state_ptr).fonts;
+                    let metrics = TrayMenuMetrics::for_window(hwnd, fonts);
+                    match entry.kind {
+                        TrayMenuKind::HeaderCard => {
+                            let title_w = string_width(fonts, &entry.first, metrics.card_title_px, true);
+                            let detail_w = if entry.second.is_empty() {
+                                0
+                            } else {
+                                string_width(fonts, &entry.second, metrics.card_detail_px, false)
+                            };
+                            let text_w = title_w.max(detail_w).clamp(0, metrics.card_max_text_w);
+                            measure.itemWidth = (metrics.card_pad_x * 2 + text_w).max(1) as u32;
+                            let mut height = metrics.card_pad_v * 2 + metrics.card_title_h;
+                            if !entry.second.is_empty() {
+                                height += metrics.card_gap + metrics.card_detail_h;
+                            }
+                            measure.itemHeight = height.max(1) as u32;
+                        }
+                        TrayMenuKind::Item => {
+                            let text_w = string_width(fonts, &entry.first, metrics.item_px, false);
+                            let mut width = metrics.item_pad_x * 2 + metrics.check_gutter + text_w;
+                            if entry.has_submenu {
+                                width += metrics.arrow_gutter;
+                            }
+                            measure.itemWidth = width.max(1) as u32;
+                            measure.itemHeight = metrics.item_h.max(1) as u32;
+                        }
+                        TrayMenuKind::Separator => {
+                            measure.itemWidth = (metrics.item_pad_x * 2 + metrics.check_gutter).max(1) as u32;
+                            measure.itemHeight = metrics.separator_h.max(1) as u32;
+                        }
+                    }
+                    return LRESULT(1);
+                }
+            }
+            DefWindowProcW(hwnd, message, wparam, lparam)
+        }
         WM_DRAWITEM => {
             if !state_ptr.is_null() && lparam.0 != 0 {
-                let item = unsafe { &*(lparam.0 as *const DRAWITEMSTRUCT) };
-                if item.CtlID as usize == LISTBOX_ID && item.hwndItem == (*state_ptr).listbox {
+                let item = &*(lparam.0 as *const DRAWITEMSTRUCT);
+                if item.CtlType == ODT_MENU {
+                    if item.itemData != 0 {
+                        (*state_ptr).draw_tray_menu_item(item);
+                    }
+                } else if item.CtlID as usize == LISTBOX_ID && item.hwndItem == (*state_ptr).listbox {
                     (*state_ptr).draw_history_item(item);
                 }
             }
@@ -9557,22 +10088,31 @@ mod tests {
     }
 
     #[test]
-    fn tray_menu_header_escapes_ampersands_and_caps_the_text() {
-        // Ampersands double for the menu parser, a missing or blank track
-        // yields no header, and an overlong one is ellipsized to the cap.
+    fn tray_menu_card_builds_two_lines_and_caps_both() {
+        // The card's first line carries state + title, the second carries the
+        // reported detail fields; both lines are capped independently.
         let rock = activity("Rock & Roll", "AC/DC", PlaybackState::Playing);
-        assert_eq!(
-            tray_menu_header(Some(&rock)).as_deref(),
-            Some("Playing: Rock && Roll — AC/DC")
-        );
-        assert_eq!(tray_menu_header(None), None);
+        let card = tray_menu_card(Some(&rock)).expect("card");
+        assert_eq!(card.title, "Playing: Rock & Roll");
+        assert_eq!(card.detail, "AC/DC · Spotify");
+        assert_eq!(tray_menu_card(None), None);
         let blank = activity("", "Artist", PlaybackState::Playing);
-        assert_eq!(tray_menu_header(Some(&blank)), None);
+        assert_eq!(tray_menu_card(Some(&blank)), None);
 
-        let long = activity(&"x".repeat(300), "", PlaybackState::Paused);
-        let header = tray_menu_header(Some(&long)).expect("header");
-        assert!(header.ends_with('…'));
-        assert_eq!(header.encode_utf16().count(), TRAY_MENU_HEADER_MAX_CHARS);
+        // Unreported fields are omitted; a reported duration is shown.
+        let mut full = activity("Song", "Artist", PlaybackState::Paused);
+        full.track.source_app = SourceIdentity::default();
+        full.track.duration_secs = Some(245);
+        let card = tray_menu_card(Some(&full)).expect("card");
+        assert_eq!(card.title, "Paused: Song");
+        assert_eq!(card.detail, "Artist · 4:05");
+
+        let long = activity(&"x".repeat(300), &"y".repeat(300), PlaybackState::Paused);
+        let card = tray_menu_card(Some(&long)).expect("card");
+        assert!(card.title.ends_with('…'));
+        assert_eq!(card.title.encode_utf16().count(), TRAY_MENU_HEADER_MAX_CHARS);
+        assert!(card.detail.ends_with('…'));
+        assert_eq!(card.detail.encode_utf16().count(), TRAY_MENU_HEADER_MAX_CHARS);
     }
 
     #[test]

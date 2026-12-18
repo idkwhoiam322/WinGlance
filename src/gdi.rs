@@ -2,11 +2,11 @@ use crate::winapi::{create_font, delete_object, select_object};
 use crate::winutil::wide;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use windows::Win32::Foundation::{COLORREF, RECT};
+use windows::Win32::Foundation::{COLORREF, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
     ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER,
-    DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DrawTextW, FF_DONTCARE, GetTextMetricsW, HDC, HFONT,
-    OUT_DEFAULT_PRECIS, SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT,
+    DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DrawTextW, FF_DONTCARE, GetTextExtentPoint32W,
+    GetTextMetricsW, HDC, HFONT, OUT_DEFAULT_PRECIS, SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT,
 };
 use windows::core::PCWSTR;
 
@@ -165,4 +165,38 @@ pub(crate) fn draw_string(
             select_object(hdc, old_font);
         }
     });
+}
+
+/// Pixel width of `value` on one line in the same font `draw_string` uses.
+/// Pure measurement for owner-drawn menus; returns 0 for empty or failed
+/// font/DC creation so callers treat it as no text.
+pub(crate) fn string_width(fonts: &FontProvider, value: &str, height: i32, bold: bool) -> i32 {
+    if value.is_empty() {
+        return 0;
+    }
+    let (font, _) = fonts.font_for(height, bold);
+    if font.0.is_null() {
+        return 0;
+    }
+    thread_local! {
+        static MEASURE_UTF16: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
+    }
+    MEASURE_UTF16.with(|cell| {
+        let mut text = cell.borrow_mut();
+        text.clear();
+        text.extend(value.encode_utf16());
+        unsafe {
+            let hdc = CreateCompatibleDC(None);
+            if hdc.0.is_null() {
+                0
+            } else {
+                let _dc = crate::winutil::DcGuard(hdc);
+                let old_font = select_object(hdc, font);
+                let mut size = SIZE::default();
+                let ok = GetTextExtentPoint32W(hdc, &text, &mut size).as_bool();
+                select_object(hdc, old_font);
+                if ok { size.cx.max(0) } else { 0 }
+            }
+        }
+    })
 }

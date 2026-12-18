@@ -25,14 +25,15 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::DataExchange::SetClipboardData;
 use windows::Win32::System::Registry::{HKEY, REG_VALUE_TYPE, RegSetValueExW};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, WINEVENTPROC};
+use windows::Win32::UI::Controls::SetWindowTheme;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, GWL_EXSTYLE, GetWindowLongPtrW, HCURSOR, HMENU, IsWindow, KillTimer, MSG,
-    PEEK_MESSAGE_REMOVE_TYPE, PeekMessageW, PostMessageW, SET_WINDOW_POS_FLAGS, SHOW_WINDOW_CMD, SendMessageW,
-    SetCursor, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, TIMERPROC, TRACK_POPUP_MENU_FLAGS,
-    TrackPopupMenu, UPDATE_LAYERED_WINDOW_FLAGS, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
-    WINDOW_EX_STYLE, WINDOW_STYLE,
+    CreateWindowExW, GWL_EXSTYLE, GetMenuItemCount, GetWindowLongPtrW, HCURSOR, HMENU, InsertMenuItemW, IsWindow,
+    KillTimer, MENUINFO, MENUITEMINFOW, MSG, PEEK_MESSAGE_REMOVE_TYPE, PeekMessageW, PostMessageW,
+    SET_WINDOW_POS_FLAGS, SHOW_WINDOW_CMD, SendMessageW, SetCursor, SetMenuInfo, SetTimer, SetWindowDisplayAffinity,
+    SetWindowLongPtrW, SetWindowPos, TIMERPROC, TRACK_POPUP_MENU_FLAGS, TrackPopupMenu, UPDATE_LAYERED_WINDOW_FLAGS,
+    UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
 use windows::core::{PCWSTR, Result};
 
@@ -131,6 +132,28 @@ pub unsafe fn track_popup_menu(
     rect: Option<*const RECT>,
 ) -> i32 {
     unsafe { TrackPopupMenu(menu, flags, x, y, Some(reserved), hwnd, rect).0 }
+}
+
+/// `InsertMenuItemW`; `position` is a zero-based position because this
+/// facade always inserts by position.
+pub unsafe fn insert_menu_item(menu: HMENU, position: u32, info: &MENUITEMINFOW) -> Result<()> {
+    unsafe { InsertMenuItemW(menu, position, true, info) }
+}
+
+/// `GetMenuItemCount`; negative when the handle is invalid.
+pub unsafe fn menu_item_count(menu: HMENU) -> i32 {
+    unsafe { GetMenuItemCount(Some(menu)) }
+}
+
+/// `SetMenuInfo`.
+pub unsafe fn set_menu_info(menu: HMENU, info: &MENUINFO) -> Result<()> {
+    unsafe { SetMenuInfo(menu, info) }
+}
+
+/// `SetWindowTheme`; empty `sub_app` and `sub_id` strings turn off visual
+/// styles for `hwnd` alone.
+pub unsafe fn set_window_theme(hwnd: HWND, sub_app: PCWSTR, sub_id: PCWSTR) -> Result<()> {
+    unsafe { SetWindowTheme(hwnd, sub_app, sub_id) }
 }
 
 /// `UpdateLayeredWindow` (alpha-composited blit of the pill).
