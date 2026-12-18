@@ -4762,10 +4762,21 @@ fn defer_expired(deferred_at: Option<Instant>) -> bool {
 /// same buffer and the palette derived from it cannot shift between pill
 /// shows; both windows derive the side from the buffer length.
 fn with_decoded_art(mut track: TrackInfo, size: usize) -> TrackInfo {
-    let decoded = track
-        .artwork
-        .as_deref()
-        .and_then(|bytes| decode_artwork_pm(bytes, size));
+    let decoded = match track.artwork.as_deref() {
+        Some(bytes) => {
+            let decoded = decode_artwork_pm(bytes, size);
+            if decoded.is_none() {
+                debug!(
+                    "artwork decode rejected | bytes={} | target={} | {}",
+                    bytes.len(),
+                    size,
+                    track_label(&track)
+                );
+            }
+            decoded
+        }
+        None => None,
+    };
     track.decoded_art = decoded.as_ref().map(|(pm, _, _)| Arc::from(pm.as_slice()));
     track.decoded_art_size = decoded.as_ref().map(|(_, w, h)| (*w, *h));
     track

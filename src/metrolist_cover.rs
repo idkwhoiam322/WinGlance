@@ -712,7 +712,7 @@ fn cover_url_for(song: &PersistedSong) -> Result<CoverRequest, CoverFailure> {
     {
         return Ok(CoverRequest {
             host,
-            path,
+            path: request_cover_path(host, path),
             via: "thumbnail",
         });
     }
@@ -726,6 +726,49 @@ fn cover_url_for(song: &PersistedSong) -> Result<CoverRequest, CoverFailure> {
         path: format!("/vi/{id}/mqdefault.jpg"),
         via: "video-id",
     })
+}
+
+/// Square edge requested for `yt3` thumbnails. Metrolist stores YouTube
+/// channel/album thumbnails with a `=s0` (original) or oversized `=sN` size
+/// suffix; originals can be 3000x3000 and are rejected by the artwork
+/// decoder's `ART_MAX_DIM` cap. A 544px square decodes reliably and keeps the
+/// HTTP body well below the fetch cap.
+const THUMBNAIL_EDGE: u32 = 544;
+
+/// Rewrites a `yt3.googleusercontent.com` thumbnail size suffix `=s0` or
+/// `=sN` with `N > 544` to `=s544`, preserving any `-option` suffixes. Other
+/// hosts and paths stay byte-identical.
+fn request_cover_path(host: &str, path: String) -> String {
+    if host != "yt3.googleusercontent.com" {
+        return path;
+    }
+    let (prefix, segment) = match path.rfind('/') {
+        Some(index) => (&path[..=index], &path[index + 1..]),
+        None => ("", path.as_str()),
+    };
+    let Some(start) = segment.rfind("=s") else {
+        return path;
+    };
+    let digits_start = start + 2;
+    let digits_len = segment[digits_start..].bytes().take_while(u8::is_ascii_digit).count();
+    if digits_len == 0 {
+        return path;
+    }
+    let digits_end = digits_start + digits_len;
+    if !matches!(segment.as_bytes().get(digits_end), None | Some(b'-')) {
+        return path;
+    }
+    let Ok(size) = segment[digits_start..digits_end].parse::<u32>() else {
+        return path;
+    };
+    if size != 0 && size <= THUMBNAIL_EDGE {
+        return path;
+    }
+    format!(
+        "{prefix}{}=s{THUMBNAIL_EDGE}{}",
+        &segment[..start],
+        &segment[digits_end..]
+    )
 }
 
 /// The artwork decoder supports JPEG/PNG only (WebP intentionally renders as
@@ -1366,6 +1409,65 @@ mod tests {
         assert_eq!(request.host, "yt3.googleusercontent.com");
         assert_eq!(request.path, "/GcrDhHXqrPm4BjS=w544-h544-l90-rj");
         assert_eq!(request.via, "thumbnail");
+    }
+
+    #[test]
+    fn yt3_thumbnail_size_is_clamped_to_the_decoder_friendly_edge() {
+        // `=s0` asks YouTube for the original (often 3000x3000), and any
+        // `=sN` above 544 would also be oversized; both become `=s544`,
+        // preserving the `-option` suffixes. Smaller sizes and `=w` forms
+        // are already bounded and stay untouched.
+        for (thumbnail, expected) in [
+            (
+                "https://yt3.googleusercontent.com/GcrDhHXqrPm4BjS=s0",
+                "/GcrDhHXqrPm4BjS=s544",
+            ),
+            (
+                "https://yt3.googleusercontent.com/GcrDhHXqrPm4BjS=s0-l90-rj",
+                "/GcrDhHXqrPm4BjS=s544-l90-rj",
+            ),
+            (
+                "https://yt3.googleusercontent.com/GcrDhHXqrPm4BjS=s3000-c-k-c0x00ffffff-no-rj",
+                "/GcrDhHXqrPm4BjS=s544-c-k-c0x00ffffff-no-rj",
+            ),
+            (
+                "https://yt3.googleusercontent.com/GcrDhHXqrPm4BjS=s544",
+                "/GcrDhHXqrPm4BjS=s544",
+            ),
+            (
+                "https://yt3.googleusercontent.com/GcrDhHXqrPm4BjS=s200",
+                "/GcrDhHXqrPm4BjS=s200",
+            ),
+            (
+                "https://yt3.googleusercontent.com/GcrDhHXqrPm4BjS=w544-h544-l90-rj",
+                "/GcrDhHXqrPm4BjS=w544-h544-l90-rj",
+            ),
+        ] {
+            let entry = song("sWMk8dwljFU", "Song", "Artist", Some(thumbnail), Some(100.0));
+            let request = cover_url_for(&entry).unwrap();
+            assert_eq!(request.host, "yt3.googleusercontent.com");
+            assert_eq!(request.path, expected, "thumbnail {thumbnail}");
+        }
+
+        // The rewrite is scoped to yt3: other allowlisted hosts keep their
+        // exact thumbnail path.
+        for (thumbnail, host, expected) in [
+            (
+                "https://lh3.googleusercontent.com/cover=s0",
+                "lh3.googleusercontent.com",
+                "/cover=s0",
+            ),
+            (
+                "https://i.ytimg.com/vi/sWMk8dwljFU/s0.jpg",
+                "i.ytimg.com",
+                "/vi/sWMk8dwljFU/s0.jpg",
+            ),
+        ] {
+            let entry = song("sWMk8dwljFU", "Song", "Artist", Some(thumbnail), Some(100.0));
+            let request = cover_url_for(&entry).unwrap();
+            assert_eq!(request.host, host);
+            assert_eq!(request.path, expected);
+        }
     }
 
     #[test]
