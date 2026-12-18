@@ -663,16 +663,18 @@ const _: () = assert!(ARTWORK_DECODE_BYTES <= MAX_FIXED_ARTWORK_DECODE_BYTES);
 /// Artwork only ever displays at ~200px, so refusing anything larger than
 /// this defeats decompression bombs (a header can claim huge dimensions
 /// while the compressed payload is tiny) without affecting real album art.
-/// 2048² bounds the transient decode to ~16 MB RGBA (once per emitted track
+/// 4096² bounds the transient decode to 64 MB RGBA (once per emitted track
 /// on the worker, not per animation frame; unique covers only via the
-/// generation cache); real covers are ≤1024² anyway. An oversized header
-/// claiming >2048 is rejected via `image::Limits` before allocating the
-/// decoded buffer; the residual 16 MiB for an exactly-2048 hostile image is
-/// accepted as bounded per-track cost. The cap runs on the SMTC worker
-/// (decode happens there, once per emitted track). JPEG/PNG only (`image`
-/// features `jpeg,png`); other formats (incl. WebP) return `None` and the
-/// pill renders a placeholder — no new dep, safe fallback.
-const ART_MAX_DIM: u32 = 2048;
+/// generation cache) and covers observed 3000×3000 Metrolist originals with
+/// margin. Higher limits grow quadratically: 8192² would allow 256 MB per
+/// decode with no benefit for album art. An oversized header claiming >4096
+/// is rejected via `image::Limits` before allocating the decoded buffer; the
+/// residual 64 MiB for an exactly-4096 hostile image is accepted as bounded
+/// per-track cost. The cap runs on the SMTC worker (decode happens there,
+/// once per emitted track). JPEG/PNG only (`image` features `jpeg,png`);
+/// other formats (incl. WebP) return `None` and the pill renders a
+/// placeholder — no new dep, safe fallback.
+const ART_MAX_DIM: u32 = 4096;
 
 /// Decodes artwork bytes with a hard cap on source dimensions. The `image`
 /// crate's dimension limits are strict, so an oversized image fails here
@@ -1237,6 +1239,26 @@ mod tests {
         let (pixels, w, h) = decode_artwork_pm(&encode_png(&image), 1).expect("decode");
         assert_eq!((w, h), (1, 1));
         assert_eq!(pixels, vec![25, 50, 100, 128]);
+    }
+
+    #[test]
+    fn decode_artwork_accepts_sources_above_the_old_cap_and_rejects_oversize() {
+        let png = |width, height, color| encode_png(&image::RgbaImage::from_pixel(width, height, image::Rgba(color)));
+        let within = png(2049, 1, [12, 34, 56, 255]);
+        let (_, w, h) = decode_artwork_pm(&within, 4).expect("source above 2048 decodes");
+        assert_eq!((w, h), (4, 1));
+        assert!(
+            decode_limited(&png(4096, 1, [0, 0, 0, 255])).is_some(),
+            "4096 boundary is accepted"
+        );
+        assert!(
+            decode_limited(&png(4097, 1, [0, 0, 0, 255])).is_none(),
+            "width above the cap is rejected"
+        );
+        assert!(
+            decode_limited(&png(1, 4097, [0, 0, 0, 255])).is_none(),
+            "height above the cap is rejected"
+        );
     }
 
     #[test]

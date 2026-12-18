@@ -277,12 +277,12 @@ receives sanitized, bounded payloads:
   `log_lines_cannot_be_injected_through_hostile_metadata`).
 - **Artwork** — `read_thumbnail` caps the stream at `MAX_THUMBNAIL_BYTES` =
   4 MiB *before* creating the buffer; `decode_limited` caps dimensions at
-  2048×2048; decoding runs on the worker only, once per emitted track, into a
-  fixed 256×256 premultiplied buffer the UI thread converts but never
-  re-decodes. Retained covers are bounded by `MAX_RETAINED_ARTWORK_BYTES` =
-  64 MiB with eviction; in-flight queued covers by
-  `MAX_IN_FLIGHT_ARTWORK_BYTES` = 64 MiB across the channel + retry mailbox
-  (see the event-forwarder note in *Threading model*).
+  4096×4096 (64 MiB transient RGBA worst case); decoding runs on the worker
+  only, once per emitted track, into a fixed 256×256 premultiplied buffer
+  the UI thread converts but never re-decodes. Retained covers are bounded
+  by `MAX_RETAINED_ARTWORK_BYTES` = 64 MiB with eviction; in-flight queued
+  covers by `MAX_IN_FLIGHT_ARTWORK_BYTES` = 64 MiB across the channel + retry
+  mailbox (see the event-forwarder note in *Threading model*).
 - **Timeline values** — `normalize_timeline` rejects non-finite values,
   clamps position to `0..=duration` and rate to `0.0..=16.0`; the overlay
   clamps again before drawing.
