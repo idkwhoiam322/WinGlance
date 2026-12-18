@@ -326,7 +326,7 @@ Beyond these knobs the pill derives its look from the playing track:
 
 Logging has no configuration. A single `log-Live.log` file in
 `<data_dir>\logs` captures the current run; it is truncated at startup and
-capped at 1 MiB during the run (a churn-heavy session cannot grow the file
+capped at 64 MiB during the run (a churn-heavy session cannot grow the file
 without bound). The in-app **Restart app** action is the exception: it
 preserves the previous session's lines and appends a restart boundary, so a
 reloaded run stays diagnosable.

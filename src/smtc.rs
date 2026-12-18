@@ -367,6 +367,11 @@ const METROLIST_PREFETCH_DONE_TTL: Duration = Duration::from_secs(60);
 /// Minimum gap between two overflow warnings, so a hostile storm of rejected
 /// sessions cannot flood the log with one WARN per rejected session.
 const OVERFLOW_WARN_INTERVAL: Duration = Duration::from_secs(60);
+/// Minimum gap between repeated `track emit skipped | reason=duplicate`
+/// diagnostics for the same source track. Repeats inside the window fold into
+/// the `duplicate_count` reported by the next logged line, so a polling loop
+/// re-reading an already-displayed track cannot saturate the live log.
+const DUPLICATE_SKIP_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Bound on the once-per-appearance reporting sets (`rejected_seen`,
 /// `ignored_seen`): a hostile storm of ever-new session keys cannot grow the
@@ -601,6 +606,11 @@ struct ListenerState {
     /// of a change and may return different bytes for the same cover, which
     /// would otherwise fire a duplicate pill for the same song.
     last_emit_at: HashMap<SourceIdentity, Instant>,
+    /// Per-source coalescing state for repeated `track emit skipped |
+    /// reason=duplicate` lines. Kept source-keyed and pruned with the other
+    /// source-level caches; the track/reason identity lives in the value so a
+    /// new track or reason logs immediately.
+    duplicate_skip_logs: HashMap<SourceIdentity, DuplicateSkipLog>,
     /// The two-color palette derived per track identity (source + title +
     /// artist), from the first trusted artwork decode for that identity. A
     /// source that re-encodes its thumbnail between reads supplies different
@@ -1140,6 +1150,7 @@ impl ListenerState {
                     .collect(),
             )),
             last_emit_at: HashMap::new(),
+            duplicate_skip_logs: HashMap::new(),
             palette_per_identity: HashMap::new(),
             palette_cache_order: VecDeque::new(),
             last_palette: None,
@@ -2456,9 +2467,24 @@ impl ListenerState {
             next.deferred_for_stale_art = false;
             let label = track_label(&plan.merged);
             debug!("track emit deferred | reason=awaiting-artwork | {label}");
-        } else if read_artwork && !plan.stale_dropped {
+        } else if read_artwork
+            && !plan.stale_dropped
+            && let Some(folded) = note_duplicate_skip(
+                &mut self.duplicate_skip_logs,
+                &plan.merged.source_app,
+                &plan.merged.title,
+                &plan.merged.artist,
+                "duplicate",
+                Instant::now(),
+                DUPLICATE_SKIP_LOG_INTERVAL,
+            )
+        {
             let label = track_label(&plan.merged);
-            debug!("track emit skipped | reason=duplicate | {label}");
+            if folded > 0 {
+                debug!("track emit skipped | reason=duplicate | {label} | duplicate_count={folded}");
+            } else {
+                debug!("track emit skipped | reason=duplicate | {label}");
+            }
         }
         Self::commit_refresh_track_state(next, prev, plan.merged, read_artwork);
     }
@@ -2992,6 +3018,8 @@ impl ListenerState {
             &mut self.artwork_generations,
         );
         self.last_emit_at
+            .retain(|source, _| active.contains(source) || self.terminal_pending.contains_key(source));
+        self.duplicate_skip_logs
             .retain(|source, _| active.contains(source) || self.terminal_pending.contains_key(source));
         // Dedup tombstones survive active prune for a window so a switch-back
         // after eviction does not duplicate the pill (B-02). No artwork bytes
@@ -4396,6 +4424,57 @@ fn dedup_capped(mut sources: Vec<String>, cap: usize) -> Vec<String> {
 /// Pure so the warn-rate contract is directly testable without a listener.
 fn overflow_warn_allowed(last: Option<Instant>, window: Duration) -> bool {
     last.is_none_or(|t| t.elapsed() >= window)
+}
+
+/// One source's coalescing state for repeated duplicate-skip diagnostics.
+#[derive(Debug, Clone)]
+struct DuplicateSkipLog {
+    title: String,
+    artist: String,
+    reason: &'static str,
+    logged_at: Instant,
+    folded: u64,
+}
+
+/// Decides whether one duplicate-skip occurrence writes a log line. Returns
+/// `Some(folded)` when it logs (`folded` is the number of repeat occurrences
+/// suppressed since the previous line; 0 for a first occurrence or a
+/// track/reason change) and `None` while the repeat folds into the current
+/// cooldown window.
+fn note_duplicate_skip(
+    logs: &mut HashMap<SourceIdentity, DuplicateSkipLog>,
+    source: &SourceIdentity,
+    title: &str,
+    artist: &str,
+    reason: &'static str,
+    now: Instant,
+    window: Duration,
+) -> Option<u64> {
+    if let Some(entry) = logs.get_mut(source)
+        && entry.title == title
+        && entry.artist == artist
+        && entry.reason == reason
+    {
+        if now.saturating_duration_since(entry.logged_at) < window {
+            entry.folded = entry.folded.saturating_add(1);
+            return None;
+        }
+        let folded = entry.folded;
+        entry.logged_at = now;
+        entry.folded = 0;
+        return Some(folded);
+    }
+    logs.insert(
+        source.clone(),
+        DuplicateSkipLog {
+            title: title.to_owned(),
+            artist: artist.to_owned(),
+            reason,
+            logged_at: now,
+            folded: 0,
+        },
+    );
+    Some(0)
 }
 
 /// The identity-stable palette to attach to an emitted track: reuses the
@@ -8467,6 +8546,128 @@ mod tests {
         // Just outside the window: a new warn is allowed.
         let stale = Instant::now() - Duration::from_millis(5_001);
         assert!(overflow_warn_allowed(Some(stale), window));
+    }
+
+    #[test]
+    fn duplicate_skip_logs_coalesce_per_source_track_and_reason() {
+        let window = Duration::from_secs(60);
+        let now = Instant::now();
+        let source = sid("spotify");
+        let other_source = sid("brave");
+        let mut logs = HashMap::new();
+
+        // First occurrence logs without folded repeats.
+        assert_eq!(
+            note_duplicate_skip(&mut logs, &source, "Song", "Artist", "duplicate", now, window),
+            Some(0)
+        );
+        // Repeats inside the window fold instead of logging.
+        assert_eq!(
+            note_duplicate_skip(
+                &mut logs,
+                &source,
+                "Song",
+                "Artist",
+                "duplicate",
+                now + Duration::from_secs(1),
+                window
+            ),
+            None
+        );
+        assert_eq!(
+            note_duplicate_skip(
+                &mut logs,
+                &source,
+                "Song",
+                "Artist",
+                "duplicate",
+                now + Duration::from_secs(2),
+                window
+            ),
+            None
+        );
+        // After the cooldown the next occurrence logs and reports the two
+        // folded repeats.
+        assert_eq!(
+            note_duplicate_skip(&mut logs, &source, "Song", "Artist", "duplicate", now + window, window),
+            Some(2)
+        );
+        // The count resets after that line.
+        assert_eq!(
+            note_duplicate_skip(
+                &mut logs,
+                &source,
+                "Song",
+                "Artist",
+                "duplicate",
+                now + window + Duration::from_secs(1),
+                window
+            ),
+            None
+        );
+        assert_eq!(
+            note_duplicate_skip(
+                &mut logs,
+                &source,
+                "Song",
+                "Artist",
+                "duplicate",
+                now + window + Duration::from_secs(2),
+                window
+            ),
+            None
+        );
+        assert_eq!(
+            note_duplicate_skip(
+                &mut logs,
+                &source,
+                "Song",
+                "Artist",
+                "duplicate",
+                now + 2 * window,
+                window
+            ),
+            Some(2)
+        );
+
+        // Track, reason, and source changes each log immediately without
+        // inheriting the previous stream's folded count.
+        assert_eq!(
+            note_duplicate_skip(
+                &mut logs,
+                &source,
+                "Next Song",
+                "Artist",
+                "duplicate",
+                now + 2 * window + Duration::from_secs(1),
+                window
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            note_duplicate_skip(
+                &mut logs,
+                &source,
+                "Next Song",
+                "Artist",
+                "placeholder",
+                now + 2 * window + Duration::from_secs(2),
+                window
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            note_duplicate_skip(
+                &mut logs,
+                &other_source,
+                "Next Song",
+                "Artist",
+                "placeholder",
+                now + 2 * window + Duration::from_secs(3),
+                window
+            ),
+            Some(0)
+        );
     }
 
     #[test]
