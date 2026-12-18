@@ -704,10 +704,15 @@ and catches a reintroduction.
 ## Metrolist cover fallback
 
 WinGlance is offline by default. The one network path is
-`behavior.metrolist_cover_fallback` (default `false`, `config.toml` only, sampled
-by the SMTC worker through `ListenerSeed` at startup; a hand edit needs a
-restart). While it is false the worker reads no Metrolist files and starts no
-cover or prefetch request.
+`behavior.metrolist_cover_fallback` (default `false`; toggled live from the
+Settings pane through `ControlCommand::SetMetrolistCoverFallback` on the
+worker's control mailbox, and seeded from `config.toml` through
+`ListenerSeed` at startup, so a hand edit needs a restart). While it is false
+the worker reads no Metrolist files and starts no cover or prefetch request.
+Enabling re-reads subscribed Metrolist sessions so a track already shown
+without a cover starts a lookup without a duplicate track emit; disabling
+clears a queued prefetch and makes the worker discard in-flight fallback and
+prefetch outcomes.
 
 When explicitly enabled, `src/metrolist_cover.rs` handles tracks whose SMTC
 source is `Metrolist` and whose media properties carry no thumbnail. A

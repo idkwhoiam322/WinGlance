@@ -6,10 +6,12 @@
 //! and cover URL, so WinGlance can fill the missing cover without guessing
 //! from title/artist search results.
 //!
-//! This is the application's only network path. It runs only when the user
-//! sets `behavior.metrolist_cover_fallback = true` in `config.toml` (default
-//! `false`); the SMTC worker samples that setting once at startup and never
-//! reads files or sends requests while it is false. The work runs on a
+//! This is the application's only network path. It runs only while the user
+//! has `behavior.metrolist_cover_fallback` enabled (default `false`), either
+//! through the Settings toggle or by editing `config.toml` (which needs a
+//! restart). The SMTC worker seeds the setting at startup and applies live
+//! Settings toggles through its control mailbox; while the setting is false
+//! it reads no Metrolist files and sends no requests. The work runs on a
 //! short-lived thread owned by the SMTC worker (see
 //! `smtc::ListenerState::start_metrolist_cover`). This module only resolves the
 //! current song and fetches its image; the worker applies the result if the

@@ -95,8 +95,9 @@ notifications_enabled = true
 # Metrolist track that publishes no thumbnail, sends an outbound HTTPS GET
 # to one of three allowlisted cover hosts (yt3.googleusercontent.com,
 # lh3.googleusercontent.com, i.ytimg.com) using the system proxy. This is
-# the application's only network path and is off by default; config.toml
-# only (no Settings UI), and a hand edit requires a restart.
+# the application's only network path and is off by default; toggle
+# "Metrolist cover fallback" in Settings for a live change, or edit here
+# and restart.
 metrolist_cover_fallback = false
 debounce_ms = 200
 # How long the cursor must rest on a history-table cell before its tooltip

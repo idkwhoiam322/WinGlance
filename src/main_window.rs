@@ -450,6 +450,7 @@ enum SettingId {
     StartOnLogin,
     CloseToTray,
     AllowedApps,
+    MetrolistCoverFallback,
     Layout,
     Position,
     SeparateCompact,
@@ -3230,6 +3231,7 @@ impl MainWindowState {
             SettingId::StartOnLogin,
             SettingId::CloseToTray,
             SettingId::AllowedApps,
+            SettingId::MetrolistCoverFallback,
         ] {
             natural.push(SettingsItem::Row {
                 id,
@@ -3546,6 +3548,7 @@ impl MainWindowState {
             self.accent_color
         };
         let notifications_enabled = cfg.behavior.notifications_enabled;
+        let metrolist_cover_fallback = cfg.behavior.metrolist_cover_fallback;
         let settings_hover = self.settings_hover;
         let duration_ms = cfg.overlay.duration_ms;
         // The value the pill actually applies: while
@@ -3688,6 +3691,15 @@ impl MainWindowState {
                                 "OFF".to_string()
                             },
                             if close_to_tray { accent } else { colors.faint },
+                        ),
+                        SettingId::MetrolistCoverFallback => (
+                            "Metrolist cover fallback",
+                            if metrolist_cover_fallback {
+                                "ON".to_string()
+                            } else {
+                                "OFF".to_string()
+                            },
+                            if metrolist_cover_fallback { accent } else { colors.faint },
                         ),
                         SettingId::Duration => {
                             let value = if duration_effective_ms > duration_ms {
@@ -3852,6 +3864,7 @@ impl MainWindowState {
                         | SettingId::StartOnLogin
                         | SettingId::CloseToTray
                         | SettingId::AllowedApps
+                        | SettingId::MetrolistCoverFallback
                         | SettingId::SeparateCompact
                         | SettingId::DismissOnHover
                         | SettingId::ExpandCompactOnHover
@@ -6169,6 +6182,7 @@ enum SettingAction {
     ToggleNotifications,
     ToggleStartOnLogin,
     ToggleCloseToTray,
+    ToggleMetrolistCoverFallback,
     SetDuration(u64),
     CustomDuration,
     ToggleRespectSystemDuration,
@@ -6222,6 +6236,7 @@ fn setting_action_at(id: SettingId, rect: &RECT, x: i32, y: i32, scale: f32) -> 
         SettingId::Notifications => Some(SettingAction::ToggleNotifications),
         SettingId::StartOnLogin => Some(SettingAction::ToggleStartOnLogin),
         SettingId::CloseToTray => Some(SettingAction::ToggleCloseToTray),
+        SettingId::MetrolistCoverFallback => Some(SettingAction::ToggleMetrolistCoverFallback),
         SettingId::Duration => {
             let segments = segment_rects(&control, 5, (4.0 * scale) as i32);
             let index = segments.iter().position(|s| x >= s.left && x < s.right)?;
@@ -6517,6 +6532,20 @@ fn perform_setting_action(hwnd: HWND, id: SettingId, row_index: usize, rect: &RE
             info!("close to tray {}", if new_value { "enabled" } else { "disabled" });
             state.invalidate();
         }
+        SettingAction::ToggleMetrolistCoverFallback => {
+            let new_value = !state.cfg().behavior.metrolist_cover_fallback;
+            state.mutate_config(|cfg| cfg.behavior.metrolist_cover_fallback = new_value);
+            push_control(
+                &state.control_mailbox,
+                &state.control_tx,
+                ControlCommand::SetMetrolistCoverFallback(new_value),
+            );
+            info!(
+                "Metrolist cover fallback {}",
+                if new_value { "enabled" } else { "disabled" }
+            );
+            state.invalidate();
+        }
         SettingAction::SetDuration(duration) => {
             state.mutate_config(|cfg| cfg.overlay.duration_ms = duration);
             state.push_effective_duration();
@@ -6788,6 +6817,25 @@ mod setting_action_tests {
                 HorizontalPosition::Right
             ))
         ));
+    }
+
+    #[test]
+    fn toggle_rows_route_to_their_typed_actions() {
+        let rect = row();
+        let control = row_split(&rect, 1.0).control;
+        let (x, y) = ((control.left + control.right) / 2, (control.top + control.bottom) / 2);
+        assert_eq!(
+            setting_action_at(SettingId::Notifications, &rect, x, y, 1.0),
+            Some(SettingAction::ToggleNotifications)
+        );
+        assert_eq!(
+            setting_action_at(SettingId::CloseToTray, &rect, x, y, 1.0),
+            Some(SettingAction::ToggleCloseToTray)
+        );
+        assert_eq!(
+            setting_action_at(SettingId::MetrolistCoverFallback, &rect, x, y, 1.0),
+            Some(SettingAction::ToggleMetrolistCoverFallback)
+        );
     }
 
     #[test]
@@ -8088,6 +8136,7 @@ fn setting_label(id: SettingId) -> &'static str {
         SettingId::StartOnLogin => "Start on login",
         SettingId::CloseToTray => "Close to tray",
         SettingId::AllowedApps => "Allowed apps",
+        SettingId::MetrolistCoverFallback => "Metrolist cover fallback",
         SettingId::Layout => "Layout",
         SettingId::Position => "Expanded Position",
         SettingId::SeparateCompact => "Compact Position follows Expanded Position",
@@ -8119,6 +8168,7 @@ fn setting_is_toggle(id: SettingId) -> bool {
             | SettingId::RespectSystemDuration
             | SettingId::StartOnLogin
             | SettingId::CloseToTray
+            | SettingId::MetrolistCoverFallback
             | SettingId::SeparateCompact
             | SettingId::DismissOnHover
             | SettingId::ExpandCompactOnHover
@@ -8150,6 +8200,7 @@ fn setting_value(id: SettingId, cfg: &Config) -> String {
         SettingId::RespectSystemDuration => on_off(cfg.overlay.respect_system_message_duration),
         SettingId::StartOnLogin => on_off(cfg.behavior.start_on_login),
         SettingId::CloseToTray => on_off(cfg.behavior.close_to_tray),
+        SettingId::MetrolistCoverFallback => on_off(cfg.behavior.metrolist_cover_fallback),
         // Polarity is inverted from the persisted field: "ON" means the Compact
         // pill follows the Expanded position (field `false`).
         SettingId::SeparateCompact => on_off(!cfg.overlay.compact_position_separate),
@@ -8228,6 +8279,7 @@ fn setting_toggle_on(id: SettingId, cfg: &Config) -> bool {
         SettingId::RespectSystemDuration => cfg.overlay.respect_system_message_duration,
         SettingId::StartOnLogin => cfg.behavior.start_on_login,
         SettingId::CloseToTray => cfg.behavior.close_to_tray,
+        SettingId::MetrolistCoverFallback => cfg.behavior.metrolist_cover_fallback,
         SettingId::SeparateCompact => !cfg.overlay.compact_position_separate,
         SettingId::DismissOnHover => cfg.overlay.dismiss_on_hover,
         SettingId::ExpandCompactOnHover => cfg.overlay.expand_compact_on_hover,
@@ -9166,6 +9218,18 @@ mod tests {
         assert_eq!(setting_row_name(SettingId::ClickThrough, &cfg), "Click-through: OFF");
         cfg.overlay.click_through = true;
         assert_eq!(setting_row_name(SettingId::ClickThrough, &cfg), "Click-through: ON");
+        cfg.behavior.metrolist_cover_fallback = false;
+        assert_eq!(
+            setting_row_name(SettingId::MetrolistCoverFallback, &cfg),
+            "Metrolist cover fallback: OFF"
+        );
+        assert!(!setting_toggle_on(SettingId::MetrolistCoverFallback, &cfg));
+        cfg.behavior.metrolist_cover_fallback = true;
+        assert_eq!(
+            setting_row_name(SettingId::MetrolistCoverFallback, &cfg),
+            "Metrolist cover fallback: ON"
+        );
+        assert!(setting_toggle_on(SettingId::MetrolistCoverFallback, &cfg));
 
         // Formatted values. Duration mirrors the painted row: the configured
         // value, plus the "(system Ns)" suffix when the system preference
@@ -10050,6 +10114,7 @@ mod tests {
             SettingId::StartOnLogin,
             SettingId::CloseToTray,
             SettingId::AllowedApps,
+            SettingId::MetrolistCoverFallback,
             SettingId::Layout,
             SettingId::Position,
             SettingId::SeparateCompact,

@@ -29,6 +29,9 @@ use windows_future::AsyncStatus;
 /// the shared config lock — the listener's per-turn config poll and its
 /// last-seen markers existed only to paper over the up-to-2s lag of that
 /// poll, and a pushed command is current the moment it is applied.
+// Every command carries an absolute value, so the shared `Set` prefix names
+// the operation the same way in the mailbox, the executor, and the tests.
+#[allow(clippy::enum_variant_names)]
 pub(crate) enum ControlCommand {
     /// The user toggled `behavior.notifications_enabled` in the settings
     /// pane or the tray menu. `true` also forces a one-shot re-show of the
@@ -40,6 +43,12 @@ pub(crate) enum ControlCommand {
     /// the patterns once at apply time and stores them, replacing its last
     /// pushed copy.
     SetAllowedSources(Vec<String>),
+    /// The user toggled `behavior.metrolist_cover_fallback` in the settings
+    /// pane. Enabling re-reads subscribed Metrolist sessions so a track
+    /// already on the pill without a cover starts its lookup; disabling
+    /// clears a queued prefetch and makes the worker discard results still
+    /// in flight.
+    SetMetrolistCoverFallback(bool),
 }
 
 /// Latest-value mailbox for worker control commands. The main window
@@ -54,6 +63,7 @@ pub(crate) enum ControlCommand {
 pub(crate) struct ControlMailbox {
     notifications: Option<bool>,
     allowed_sources: Option<Vec<String>>,
+    metrolist_cover_fallback: Option<bool>,
 }
 
 impl ControlMailbox {
@@ -62,18 +72,24 @@ impl ControlMailbox {
         match command {
             ControlCommand::SetNotificationsEnabled(value) => self.notifications = Some(value),
             ControlCommand::SetAllowedSources(sources) => self.allowed_sources = Some(sources),
+            ControlCommand::SetMetrolistCoverFallback(enabled) => {
+                self.metrolist_cover_fallback = Some(enabled);
+            }
         }
     }
 
     /// Takes every pending command (at most one per kind) and clears the
     /// mailbox, in a fixed kind order.
     fn drain(&mut self) -> Vec<ControlCommand> {
-        let mut commands = Vec::with_capacity(2);
+        let mut commands = Vec::with_capacity(3);
         if let Some(value) = self.notifications.take() {
             commands.push(ControlCommand::SetNotificationsEnabled(value));
         }
         if let Some(sources) = self.allowed_sources.take() {
             commands.push(ControlCommand::SetAllowedSources(sources));
+        }
+        if let Some(enabled) = self.metrolist_cover_fallback.take() {
+            commands.push(ControlCommand::SetMetrolistCoverFallback(enabled));
         }
         commands
     }
@@ -606,9 +622,10 @@ struct ListenerState {
     /// artwork still derives and caches its own palette. Not persisted, so a
     /// cold start begins at the configured accent.
     last_palette: Option<Palette>,
-    /// Explicit opt-in for the Metrolist cover fallback; sampled once from
-    /// the seed at worker construction. While false, no Metrolist queue file
-    /// is read and no cover request is started.
+    /// Explicit opt-in for the Metrolist cover fallback; seeded from the
+    /// startup config and updated live by `SetMetrolistCoverFallback` pushes.
+    /// While false, no Metrolist queue file is read and no cover request is
+    /// started.
     metrolist_cover_fallback: bool,
     /// Metrolist cover fallback bytes keyed by the exact SMTC identity that
     /// lacked a thumbnail. Injected back by `hydrate_refresh_track` when
@@ -1389,8 +1406,41 @@ impl ListenerState {
                 self.cached_allowed = Some((sources, normalized));
                 debug!("media-sources allow list pushed by the settings UI");
             }
+            ControlCommand::SetMetrolistCoverFallback(enabled) => {
+                self.metrolist_cover_fallback = enabled;
+                if enabled {
+                    debug!("Metrolist cover fallback enabled by settings push");
+                    self.refresh_metrolist_fallback_sessions();
+                } else {
+                    // A track change remembered while the prefetch slot was
+                    // busy must not start a network request after the switch
+                    // is off; in-flight outcomes are discarded when drained.
+                    self.metrolist_prefetch_pending = None;
+                    debug!("Metrolist cover fallback disabled by settings push");
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Re-reads subscribed Metrolist sessions after a live enable so a track
+    /// already on the pill without a cover starts its lookup through the
+    /// normal refresh path. An unchanged track does not re-emit here; the
+    /// lookup's completion later surfaces the artwork gain. Sessions the
+    /// source allow-list or current-session rule excludes are skipped by
+    /// `refresh_session`.
+    fn refresh_metrolist_fallback_sessions(&mut self) {
+        let sessions: Vec<GlobalSystemMediaTransportControlsSession> = self
+            .subscriptions
+            .values()
+            .filter(|subscription| crate::metrolist_cover::is_metrolist(&read_source_app(&subscription.session)))
+            .map(|subscription| subscription.session.clone())
+            .collect();
+        for session in sessions {
+            if let Err(error) = self.refresh_session(&session, true) {
+                debug!("Metrolist cover fallback refresh failed | {error:#}");
+            }
+        }
     }
 
     /// Reads `GetPlaybackInfo` on the isolated reusable COM helper. A timeout
@@ -1779,6 +1829,10 @@ impl ListenerState {
         while let Ok(outcome) = self.metrolist_cover_rx.try_recv() {
             let key = outcome.query.key.clone();
             self.metrolist_cover_in_flight.remove(&key);
+            if !self.metrolist_cover_fallback {
+                debug!("metrolist cover fallback discarded | reason=disabled");
+                continue;
+            }
             // `total` spans spawn through this drain; `state` includes the
             // settle wait for a stale Metrolist snapshot; `http` is the
             // network fetch, and `open` is its session-setup share. All four
@@ -1924,6 +1978,10 @@ impl ListenerState {
                 continue;
             }
             self.metrolist_prefetch_in_flight = None;
+            if !self.metrolist_cover_fallback {
+                debug!("metrolist cover prefetch discarded | reason=disabled");
+                continue;
+            }
             let total_ms = outcome.started_at.elapsed().as_millis();
             let state_ms = outcome.state.as_millis();
             let settle_ms = outcome.settle.as_millis();
@@ -1955,6 +2013,10 @@ impl ListenerState {
                     ),
                 },
             }
+        }
+        if !self.metrolist_cover_fallback {
+            self.metrolist_prefetch_pending = None;
+            return;
         }
         if self.metrolist_prefetch_in_flight.is_some() {
             return;
@@ -5649,6 +5711,9 @@ mod tests {
     #[test]
     fn stale_prefetch_completion_cannot_clear_or_overwrite_the_current_slot() {
         let mut state = listener_state_for_exclusion_tests();
+        // Falling-back lookups only consume outcomes while the setting is on;
+        // the default fixture seeds it off.
+        state.metrolist_cover_fallback = true;
         let key = CoverKey::new(&sid("Metrolist"), "Current", "Artist");
         state.metrolist_prefetch_generation = 2;
         state.metrolist_prefetch_in_flight = Some((2, key.clone(), Instant::now()));
@@ -5731,6 +5796,8 @@ mod tests {
     #[test]
     fn failed_prefetch_outcome_stores_nothing_and_leaves_retry_open() {
         let mut state = listener_state_for_exclusion_tests();
+        // Outcome handling requires the fallback to be enabled.
+        state.metrolist_cover_fallback = true;
         let key = CoverKey::new(&sid("Metrolist"), "Current", "Artist");
         state.metrolist_prefetch_generation = 1;
         state.metrolist_prefetch_in_flight = Some((1, key.clone(), Instant::now()));
@@ -6775,9 +6842,11 @@ mod tests {
         mailbox.push(ControlCommand::SetNotificationsEnabled(true));
         mailbox.push(ControlCommand::SetAllowedSources(vec!["newest-app".to_string()]));
         mailbox.push(ControlCommand::SetNotificationsEnabled(false));
+        mailbox.push(ControlCommand::SetMetrolistCoverFallback(true));
+        mailbox.push(ControlCommand::SetMetrolistCoverFallback(false));
 
         let commands = mailbox.drain();
-        assert_eq!(commands.len(), 2, "one command per kind, newest first");
+        assert_eq!(commands.len(), 3, "one command per kind, newest value wins");
         assert!(
             matches!(&commands[0], ControlCommand::SetNotificationsEnabled(false)),
             "the newest notifications value wins"
@@ -6786,7 +6855,104 @@ mod tests {
             matches!(&commands[1], ControlCommand::SetAllowedSources(sources) if sources == &["newest-app"]),
             "the newest allow list wins"
         );
+        assert!(
+            matches!(&commands[2], ControlCommand::SetMetrolistCoverFallback(false)),
+            "the newest Metrolist cover fallback value wins"
+        );
         assert!(mailbox.drain().is_empty(), "drain clears the mailbox");
+    }
+
+    #[test]
+    fn control_set_metrolist_cover_fallback_applies_live_and_clears_pending_prefetch() {
+        let mut state = listener_state_for_exclusion_tests();
+        assert!(!state.metrolist_cover_fallback);
+        state
+            .handle_control(ControlCommand::SetMetrolistCoverFallback(true))
+            .unwrap();
+        assert!(state.metrolist_cover_fallback);
+        state.metrolist_prefetch_pending = Some(CoverQuery {
+            key: CoverKey::new(&sid("Metrolist"), "Current", "Artist"),
+            duration_secs: Some(180),
+        });
+        state
+            .handle_control(ControlCommand::SetMetrolistCoverFallback(false))
+            .unwrap();
+        assert!(!state.metrolist_cover_fallback);
+        assert!(
+            state.metrolist_prefetch_pending.is_none(),
+            "disabling must clear a queued prefetch so no request starts after the switch is off"
+        );
+        std::mem::forget(state);
+    }
+
+    #[test]
+    fn disabled_metrolist_cover_outcome_is_discarded() {
+        let mut state = listener_state_for_exclusion_tests();
+        let key = CoverKey::new(&sid("Metrolist"), "Current", "Artist");
+        state.metrolist_cover_in_flight.insert(key.clone());
+        state
+            .metrolist_cover_tx
+            .send(CoverOutcome {
+                query: CoverQuery {
+                    key: key.clone(),
+                    duration_secs: Some(180),
+                },
+                result: Ok(crate::metrolist_cover::CoverArt {
+                    bytes: Arc::from(&[1u8, 2, 3][..]),
+                    via: "thumbnail",
+                    host: "i.ytimg.com",
+                }),
+                started_at: Instant::now(),
+                state: Duration::ZERO,
+                settle: Duration::ZERO,
+                http: Duration::ZERO,
+                open: Duration::ZERO,
+                prefetched: false,
+            })
+            .unwrap();
+        state.drain_metrolist_cover();
+        assert!(state.metrolist_cover_cache.is_empty());
+        assert!(state.metrolist_cover_in_flight.is_empty());
+        std::mem::forget(state);
+    }
+
+    #[test]
+    fn disabled_metrolist_prefetch_outcome_is_discarded() {
+        let mut state = listener_state_for_exclusion_tests();
+        let key = CoverKey::new(&sid("Metrolist"), "Current", "Artist");
+        state.metrolist_prefetch_generation = 1;
+        state.metrolist_prefetch_in_flight = Some((1, key.clone(), Instant::now()));
+        state.metrolist_prefetch_pending = Some(CoverQuery {
+            key,
+            duration_secs: Some(180),
+        });
+        state
+            .metrolist_prefetch_tx
+            .send(CoverPrefetchOutcome {
+                generation: 1,
+                query: CoverQuery {
+                    key: CoverKey::new(&sid("Metrolist"), "Current", "Artist"),
+                    duration_secs: Some(180),
+                },
+                key: Some("CURRENT0001".to_owned()),
+                result: Ok(crate::metrolist_cover::CoverArt {
+                    bytes: Arc::from(&[4u8, 5, 6][..]),
+                    via: "thumbnail",
+                    host: "i.ytimg.com",
+                }),
+                started_at: Instant::now(),
+                state: Duration::ZERO,
+                settle: Duration::ZERO,
+                http: Duration::ZERO,
+                open: Duration::ZERO,
+            })
+            .unwrap();
+        state.drain_metrolist_prefetch();
+        assert!(state.metrolist_prefetch_cache.is_empty());
+        assert!(state.metrolist_prefetch_done.is_none());
+        assert!(state.metrolist_prefetch_in_flight.is_none());
+        assert!(state.metrolist_prefetch_pending.is_none());
+        std::mem::forget(state);
     }
 
     #[test]

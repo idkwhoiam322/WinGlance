@@ -146,7 +146,8 @@ checks: `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings
   name provider, the Settings-pane fragment provider, and the picker
   provider.
 - `src/metrolist_cover.rs` — optional Metrolist album-cover fallback. Off by
-  default (`behavior.metrolist_cover_fallback`); when explicitly enabled it
+  default (`behavior.metrolist_cover_fallback`, toggled live in Settings or
+  enabled in `config.toml`); when explicitly enabled it
   reads Metrolist's local queue state read-only and, only for a Metrolist
   track without a published thumbnail, performs an HTTPS GET to one of three
   allowlisted image hosts. See

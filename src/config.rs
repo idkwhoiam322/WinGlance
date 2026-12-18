@@ -373,8 +373,8 @@ pub struct BehaviorConfig {
     /// Metrolist's local settings-blobs queue files (read-only) and, when the
     /// current track has no app thumbnail, makes an HTTPS request to one of
     /// three allowlisted image hosts. Off by default because it is the only
-    /// outbound network path in WinGlance. Configurable only via config.toml,
-    /// not the Settings UI; a hand edit requires a restart.
+    /// outbound network path in WinGlance. Its Settings toggle applies live;
+    /// a hand edit to `config.toml` still needs a restart.
     pub metrolist_cover_fallback: bool,
     pub debounce_ms: u64,
     /// How long the cursor must rest on a history-table cell before its

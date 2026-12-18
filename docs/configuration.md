@@ -167,7 +167,7 @@ Expanded rules, in the compact layout the Compact rules):
 | `enable_track_change`           | `true`  | bool   | Show the pill when the track changes    |
 | `enable_playback_state_change`  | `true`  | bool   | Show a small state pill on play/pause   |
 | `notifications_enabled`         | `true`  | bool   | Master switch for pill notifications; mirrors the tray "Toggle notifications" item and is persisted so the toggle survives a restart |
-| `metrolist_cover_fallback`      | `false` | bool   | Explicit opt-in for the Metrolist album-cover fallback. Off by default; `config.toml` only (no Settings UI), and a hand edit requires a restart. See "Metrolist cover fallback and network use" below |
+| `metrolist_cover_fallback`      | `false` | bool   | Explicit opt-in for the Metrolist album-cover fallback. Off by default; toggle `Metrolist cover fallback` in Settings (persisted and applied live), or edit `config.toml` and restart. See "Metrolist cover fallback and network use" below |
 | `debounce_ms`                   | `200`   | 150-250 | Coalescing window for bursty SMTC events |
 | `history_tooltip_dwell_ms`      | `300`   | 0-2000  | How long the cursor must rest on a history-table cell before its tooltip appears (0 = immediately) |
 | `start_in_tray`                 | `true`  | bool   | Backward-compatible key retained for existing configs. The first-ever launch still opens the tracking window once for setup; later launches are silent, and `false` remains parse-compatible but no longer opens them |
@@ -201,9 +201,12 @@ JPEG or PNG.
 Track metadata (the matched video id or thumbnail URL, and thus the track
 identity) leaves the machine in that request and reaches the third-party
 image host. The fallback never logs track titles or artists in its
-diagnostics. There is no Settings UI toggle; edit `config.toml` and
-restart, or leave the default `false` to guarantee no outbound network
-traffic from WinGlance.
+diagnostics. The Settings pane's `Metrolist cover fallback` row switches it
+on and off live: enabling starts a lookup for a Metrolist track already on
+the pill without a cover, and disabling clears any queued prefetch and
+discards results still in flight. A hand edit to `config.toml` still needs a
+restart. Leave it off (the default) to guarantee no outbound network traffic
+from WinGlance.
 
 **How the persistent pill behaves when the pinned source stops playing**
 (mid-track, with another source active):
