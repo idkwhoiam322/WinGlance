@@ -1238,14 +1238,14 @@ fn main() -> Result<()> {
                     break;
                 }
                 if supervisor_sync_com_budget.breaker_open() {
-                    let reason = "SMTC synchronous COM calls stopped responding repeatedly; media notifications are disabled until WinGlance restarts to bound leaked COM threads".to_string();
+                    let reason = "SMTC synchronous COM calls stopped responding repeatedly; track pills are disabled until WinGlance restarts to bound leaked COM threads".to_string();
                     error!("{reason}");
                     let _ = supervisor_tx.send(Arc::new(MediaEvent::WorkerFailed { reason }));
                     break;
                 }
                 if leaked_worker_budget_exhausted(leaked_workers) {
                     let reason = format!(
-                        "SMTC workers have hung {MAX_LEAKED_WORKERS} times during this WinGlance run; media notifications are disabled until WinGlance restarts to bound leaked COM threads"
+                        "SMTC workers have hung {MAX_LEAKED_WORKERS} times during this WinGlance run; track pills are disabled until WinGlance restarts to bound leaked COM threads"
                     );
                     error!("{reason}");
                     let _ = supervisor_tx.send(Arc::new(MediaEvent::WorkerFailed { reason }));
@@ -1253,7 +1253,7 @@ fn main() -> Result<()> {
                 }
                 if worker_budget_exhausted(consecutive_restarts) {
                     let reason = format!(
-                        "SMTC worker failed {MAX_WORKER_RESTARTS} times in a row; restart WinGlance to restore media notifications"
+                        "SMTC worker failed {MAX_WORKER_RESTARTS} times in a row; restart WinGlance to restore track pills"
                     );
                     error!("{reason}");
                     // Unbounded send: cannot be dropped by an overloaded

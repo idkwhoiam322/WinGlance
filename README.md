@@ -8,7 +8,7 @@ interaction. Click-through is optional and off by default; see below.
 
 ## Features
 
-- **Track and playback pills** — a full notification on track change (art,
+- **Track and playback pills** — a full pill on track change (art,
   title, artist, duration, album, source app) and a compact state pill on
   play/pause/stop, with a music note on new tracks and ▶/‖/■ on state
   changes.
@@ -29,7 +29,7 @@ interaction. Click-through is optional and off by default; see below.
   you can read it (a second hover dismisses it); hover an expanded pill and
   it dismisses within 500 ms instead of waiting out its full duration. Leave
   before that hover cap fires and the original remaining lifetime is restored.
-  Queueing a newer notification caps the current pill at 500 ms the same
+  Queueing a newer pill caps the current pill at 500 ms the same
   way. Both behaviors are tunable in the Settings pane.
 - **Marquee titles** — long titles scroll only when they actually overflow
   the visible band, then stop when shown.
@@ -37,9 +37,9 @@ interaction. Click-through is optional and off by default; see below.
   margin, or drag to a custom spot with the built-in positioner.
 - **Persistent Compact layout** — unlike the transient Expanded, Compact, and
   Auto layouts, Persistent Compact keeps a compact status pill present between
-  notifications. While media is active it settles to the current source at idle
+  pills. While media is active it settles to the current source at idle
   opacity; with no active media it shows the passive `No media playing` status,
-  or `Notifications paused` when notifications are disabled.
+  or `Track pills paused` when track pills are disabled.
 - **Preferred source (pin)** — with a pin set, the persistent pill returns
   to that app's current track whenever it would fade out, while that source
   is actually playing; a paused/stopped pin is never resurrected, and with
@@ -65,14 +65,14 @@ Settings. After that, normal launches, logon startup, and Settings-triggered
 restarts stay silent in the tray. Open the tracking window again by clicking (or
 double-clicking) the tray icon. It shows the current activity and a per-source
 history on the **Now Playing** pane, plus a **Settings** pane mirroring the tray
-menu (notifications, duration, start-on-login, close-to-tray, allowed apps,
+menu (track pills, duration, start-on-login, close-to-tray, allowed apps,
 layout, position, monitor, preferred source, logs).
 
-Expanded, Compact, and Auto are transient notification layouts: when their
-current notification settles and there is nothing else to show, the overlay
+Expanded, Compact, and Auto are transient pill layouts: when their
+current pill settles and there is nothing else to show, the overlay
 hides. Persistent Compact is the always-present status layout. In that mode,
 no active media renders the passive **No media playing** card, and disabling
-notifications changes the same passive card to **Notifications paused** instead
+track pills change the same passive card to **Track pills paused** instead
 of incorrectly claiming that media stopped. The passive card has no dismiss
 deadline, progress movement, comet, marquee, or hover action, so it does not
 continuously rerender. Explicit fullscreen/listed-foreground suppression can
@@ -82,8 +82,8 @@ restored when that suppression clears.
 ### Tray menu
 
 - **Open WinGlance** — the tracking window (current activity + history list)
-- **Preview Notification** — show a sample pill
-- **Toggle notifications** — enable/disable pills
+- **Preview track pill** — show a sample pill
+- **Toggle track pills** — enable/disable pills
 - **Start with Windows** — launch at logon
 - **Close window to tray** — hide instead of quit when the window is closed
 - **Monitor** — place the pill on the active window's display, the primary

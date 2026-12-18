@@ -166,7 +166,7 @@ Expanded rules, in the compact layout the Compact rules):
 |---------------------------------|---------|--------|-----------------------------------------|
 | `enable_track_change`           | `true`  | bool   | Show the pill when the track changes    |
 | `enable_playback_state_change`  | `true`  | bool   | Show a small state pill on play/pause   |
-| `notifications_enabled`         | `true`  | bool   | Master switch for pill notifications; mirrors the tray "Toggle notifications" item and is persisted so the toggle survives a restart |
+| `notifications_enabled`         | `true`  | bool   | Master switch for track pills; mirrors the tray "Toggle track pills" item and is persisted so the toggle survives a restart |
 | `metrolist_cover_fallback`      | `false` | bool   | Explicit opt-in for the Metrolist album-cover fallback. Off by default; toggle `Metrolist cover fallback` in Settings (persisted and applied live), or edit `config.toml` and restart. See "Metrolist cover fallback and network use" below |
 | `debounce_ms`                   | `200`   | 150-250 | Coalescing window for bursty SMTC events |
 | `history_tooltip_dwell_ms`      | `300`   | 0-2000  | How long the cursor must rest on a history-table cell before its tooltip appears (0 = immediately) |
@@ -226,13 +226,13 @@ from WinGlance.
   changes — the pin's terminal stop never disturbs the content on screen;
   the pill only ever *returns* to the pin when it is playing.
 
-Re-enabling notifications (the tray toggle) restores the pill through a
+Re-enabling track pills (the tray toggle) restores the pill through a
 fixed priority, most desirable first:
 
 1. **The pinned source, while it is actually playing** — its most recent
    cached track, shown immediately instead of whatever was last shown when
-   notifications were disabled. The track cache stays live while
-   notifications are off — a song change on the pinned source during the
+   track pills were disabled. The track cache stays live while
+   track pills are off — a song change on the pinned source during the
    disabled gap is still recorded — so the restore shows the *current*
    track, not the one from before the disable.
 2. **The most recent cached track that is actually playing** (any source) —
@@ -241,7 +241,7 @@ fixed priority, most desirable first:
    that happened during the disabled gap rather than stale pre-disable
    content. This step applies with no pin configured too.
 3. **The pre-disable hold** — the pill content that was held when
-   notifications were turned off (e.g. the persistent-compact auto-hide
+   track pills were turned off (e.g. the persistent-compact auto-hide
    snapshot).
 4. **The pre-disable last-shown track** — the final fallback when nothing
    above is available.
@@ -347,8 +347,8 @@ the tracking window.
 The tray menu mirrors the `[behavior]` toggles in real time:
 
 - **Open WinGlance** — restore the tracking window.
-- **Preview Notification** — show a sample pill.
-- **Toggle notifications** — enable/disable SMTC track-change + state-change events.
+- **Preview track pill** — show a sample pill.
+- **Toggle track pills** — enable/disable SMTC track-change + state-change events.
 - **Start with Windows** — write/remove the `%APPDATA%\...\Run` registry entry.
 - **Close window to tray** — on-off (mirrors `close_to_tray`).
 - **Monitor** — which display the pill is placed on (Active window, Primary, or

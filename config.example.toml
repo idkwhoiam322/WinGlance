@@ -87,8 +87,8 @@ click_through = false
 [behavior]
 enable_track_change = true
 enable_playback_state_change = true
-# Master switch for pill notifications, mirroring the tray
-# "Toggle notifications" item; persisted so the toggle survives a restart.
+# Master switch for track pills, mirroring the tray
+# "Toggle track pills" item; persisted so the toggle survives a restart.
 notifications_enabled = true
 # Explicit opt-in for the Metrolist album-cover fallback. When true,
 # WinGlance reads Metrolist's local queue state (read-only) and, for a
@@ -112,7 +112,7 @@ start_on_login = false
 # Instead of closing the app, hide the window to the tray when its X is pressed.
 close_to_tray = true
 # Source apps to allow (case-insensitive substrings against the
-# AUMID and its label). When empty, all apps generate notifications.
+# AUMID and its label). When empty, all apps generate track pills.
 # media_sources = ["spotify"]
 # Preferred source for the persistent pill (same matching rules as
 # media_sources, but a single app). The pill keeps showing every source's

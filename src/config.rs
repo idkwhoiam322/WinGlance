@@ -366,7 +366,7 @@ impl<'de> Deserialize<'de> for MonitorMode {
 pub struct BehaviorConfig {
     pub enable_track_change: bool,
     pub enable_playback_state_change: bool,
-    /// Whether the pill shows notifications. Persisted so a toggle survives a
+    /// Whether track pills are enabled. Persisted so a toggle survives a
     /// restart; the main window is the owner, the overlay mirrors it.
     pub notifications_enabled: bool,
     /// Explicit opt-in for the Metrolist album-cover fallback: reads
@@ -386,7 +386,7 @@ pub struct BehaviorConfig {
     /// Source apps (substrings, case-insensitive, matched against the AUMID and
     /// its derived label) whose SMTC sessions are followed. When empty, all
     /// non-cooldown sources are allowed (default). When non-empty, only matching
-    /// sources generate pill notifications.
+    /// sources generate track pills.
     pub media_sources: Vec<String>,
     /// Source apps (same form, identity and matching rules as `media_sources`)
     /// that force the pill into the Compact layout while `layout = "auto"` and
@@ -2167,7 +2167,7 @@ start_in_tray = false
     fn tray_menu_lists_in_readme_and_docs_cover_every_entry() {
         // The tray menu offers more than the preset durations and the three
         // classic layouts: a custom duration entry (Custom…), the Persistent
-        // Compact layout, and a Preview Notification command. Both user-facing
+        // Compact layout, and a Preview track pill command. Both user-facing
         // documents must mention all three so the tray list cannot silently
         // drift from the menu again.
         let readme = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md"))
@@ -2175,7 +2175,7 @@ start_in_tray = false
         let doc = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/configuration.md"))
             .expect("docs/configuration.md must exist at the crate root");
         for (file, text) in [("README.md", &readme), ("docs/configuration.md", &doc)] {
-            for needle in ["Custom…", "Persistent Compact", "Preview Notification"] {
+            for needle in ["Custom…", "Persistent Compact", "Preview track pill"] {
                 assert!(text.contains(needle), "{file} must mention the tray {needle:?} entry");
             }
         }

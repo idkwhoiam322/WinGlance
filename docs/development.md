@@ -78,8 +78,8 @@ WinGlance/
   vector playback
   glyphs (play/pause/stop/music note), marquee rows, and the hover
   expand/dismiss interaction. Expanded, Compact, and Auto are transient
-  notification layouts; Persistent Compact alone owns the between-notification
-  passive status (`No media playing` / `Notifications paused`) and persistent
+  track-pill layouts; Persistent Compact alone owns the between-pill
+  passive status (`No media playing` / `Track pills paused`) and persistent
   now-playing rest. The `set_*` push functions and `show_sample` are the only
   entry points other windows reach into.
 - **icon.rs** — resolves a source app's icon from its AUMID through the shell
@@ -94,7 +94,7 @@ WinGlance/
 - **palette.rs** — the two-color quantizer (4-bit histogram, saturation/
   luminance guard, ≥ 30° hue separation) that feeds the accents and the aura.
 - **main_window.rs** — the tracking window (current activity + history) and the
-  full tray menu: Open, Toggle notifications, Start with Windows, Close to tray,
+  full tray menu: Open, Toggle track pills, Start with Windows, Close to tray,
   and the Monitor, Duration, and Layout submenus, and Quit. Also owns the
   in-memory config (settings changes are pushed to the overlay, never reloaded
   from disk), the Settings pane (keyboard-navigable, exposed to screen readers

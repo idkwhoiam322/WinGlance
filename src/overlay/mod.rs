@@ -1799,7 +1799,7 @@ impl OverlayState {
         if !self.enabled
             || (!self.config.behavior.enable_track_change && !self.config.behavior.enable_playback_state_change)
         {
-            "Notifications paused"
+            "Track pills paused"
         } else {
             "No media playing"
         }
@@ -5000,7 +5000,7 @@ impl OverlayState {
 
     fn toggle_enabled(&mut self) {
         self.enabled = !self.enabled;
-        info!("notifications {}", if self.enabled { "enabled" } else { "disabled" });
+        info!("track pills {}", if self.enabled { "enabled" } else { "disabled" });
         if !self.enabled {
             self.pending.clear();
             self.hide();
@@ -5043,7 +5043,7 @@ impl OverlayState {
             } else {
                 // No restoreable live content: refresh the passive card so
                 // the just-enabled state says "No media playing" instead of
-                // retaining the disabled-state "Notifications paused" label.
+                // retaining the disabled-state "Track pills paused" label.
                 self.show_idle();
             }
             // If no live content was available, the worker's re-show read
@@ -5731,11 +5731,11 @@ mod tests {
     fn idle_status_reports_paused_notifications_truthfully() {
         let mut state = OverlayState::new(Config::default(), EventQueue::default());
         state.enabled = false;
-        assert_eq!(state.idle_status_title(), "Notifications paused");
+        assert_eq!(state.idle_status_title(), "Track pills paused");
         state.enabled = true;
         state.config.behavior.enable_track_change = false;
         state.config.behavior.enable_playback_state_change = false;
-        assert_eq!(state.idle_status_title(), "Notifications paused");
+        assert_eq!(state.idle_status_title(), "Track pills paused");
         state.config.behavior.enable_track_change = true;
         assert_eq!(state.idle_status_title(), "No media playing");
     }

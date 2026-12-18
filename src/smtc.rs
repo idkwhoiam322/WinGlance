@@ -1390,7 +1390,7 @@ impl ListenerState {
                 // overlay) and has no media event to re-announce an unchanged
                 // track, so the pill would wait for the next real action.
                 if let Err(error) = self.reshow_current() {
-                    warn!("forced re-show on notifications re-enable failed: {error:#}");
+                    warn!("forced re-show on track pills re-enable failed: {error:#}");
                 }
             }
             ControlCommand::SetNotificationsEnabled(false) => {
@@ -1542,7 +1542,7 @@ impl ListenerState {
         // `read_track_info` carried the live playback snapshot above onto the
         // track, so the pill does not infer a state from a lagging cache.
         let label = track_label(&emitted);
-        info!("notifications re-enabled; track changed | {label}");
+        info!("track pills re-enabled; track changed | {label}");
         // Keep the caches current so the next diff-gated read does not re-emit
         // the same track and so a recovered/evicted artwork is retained for
         // later session-recreation dedup.
@@ -1580,7 +1580,7 @@ impl ListenerState {
             // records the last-known state ahead of its emit.
             self.last_known_playback_per_source
                 .insert(source.clone(), PlaybackState::Stopped);
-            info!("notifications re-enabled; stopped | source={source}");
+            info!("track pills re-enabled; stopped | source={source}");
             self.emit(MediaEvent::PlaybackStateChanged(PlaybackState::Stopped, source));
         }
     }

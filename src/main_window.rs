@@ -1163,7 +1163,7 @@ impl HistoryDisposition {
     fn detail(self) -> Option<&'static str> {
         match self {
             Self::Shown => None,
-            Self::NotificationsPaused => Some("notifications paused"),
+            Self::NotificationsPaused => Some("track pills paused"),
             Self::Redundant => Some("redundant media update"),
             Self::Rejected => Some("source not tracked (allowed-app filter or churn protection)"),
             Self::InternalFailure => Some("internal media worker failure"),
@@ -2696,13 +2696,13 @@ impl MainWindowState {
     /// the failure visible even while this window is hidden (start in tray).
     fn add_worker_failure(&mut self, reason: &str) {
         let track = TrackInfo {
-            title: "Media notifications stopped".into(),
+            title: "Track pills stopped".into(),
             artist: reason.to_string(),
             source_app: "WinGlance".into(),
             ..TrackInfo::default()
         };
         self.push_history(track, PlaybackState::Stopped, HistoryDisposition::InternalFailure);
-        show_tray_note(self.hwnd, "Media notifications stopped", reason, NIIF_ERROR);
+        show_tray_note(self.hwnd, "Track pills stopped", reason, NIIF_ERROR);
     }
 
     /// Surfaces the one-shot in-flight artwork budget warning as a tray note
@@ -3713,7 +3713,7 @@ impl MainWindowState {
 
                     let (label, value_text, value_color) = match id {
                         SettingId::Notifications => (
-                            "Notifications",
+                            "Track pills",
                             if notifications_enabled {
                                 "ON".to_string()
                             } else {
@@ -3889,7 +3889,7 @@ impl MainWindowState {
                             },
                             colors.muted,
                         ),
-                        SettingId::ShowSample => ("Preview Notification", String::new(), colors.muted),
+                        SettingId::ShowSample => ("Preview track pill", String::new(), colors.muted),
                         SettingId::CopyLogs => ("Logs", String::new(), colors.muted),
                         SettingId::OpenConfig => ("Config", String::new(), colors.muted),
                     };
@@ -4284,7 +4284,7 @@ impl MainWindowState {
                                 &self.fonts,
                                 hdc,
                                 &btn_rect,
-                                "Preview the notification",
+                                "Preview track pill",
                                 accent,
                                 hovered,
                                 scale,
@@ -6993,7 +6993,7 @@ fn perform_setting_action(hwnd: HWND, id: SettingId, row_index: usize, rect: &RE
         SettingAction::ToggleNotifications => {
             let new_value = !state.cfg().behavior.notifications_enabled;
             if unsafe { post_message(state.overlay_hwnd, TOGGLE_MSG, WPARAM(0), LPARAM(0)) }.is_err() {
-                error!("posting the notifications toggle to the overlay failed");
+                error!("posting the track pills toggle to the overlay failed");
             } else {
                 state.mutate_config(|cfg| cfg.behavior.notifications_enabled = new_value);
                 push_control(
@@ -8661,7 +8661,7 @@ unsafe fn dispatch_nc_destroy_message(
 /// Human-readable label for a settings row, matching the painted text.
 fn setting_label(id: SettingId) -> &'static str {
     match id {
-        SettingId::Notifications => "Notifications",
+        SettingId::Notifications => "Track pills",
         SettingId::Duration => "Duration",
         SettingId::RespectSystemDuration => "Respect system message duration",
         SettingId::StartOnLogin => "Start on login",
@@ -8684,7 +8684,7 @@ fn setting_label(id: SettingId) -> &'static str {
         | SettingId::GlassGuide => visual_setting_label(id),
         SettingId::PinnedSource => "Pinned source",
         SettingId::Monitor => "Monitor",
-        SettingId::ShowSample => "Preview Notification",
+        SettingId::ShowSample => "Preview track pill",
         SettingId::CopyLogs => "Logs",
         SettingId::OpenConfig => "Config",
         SettingId::AutoCompactApps => "Auto-compact apps",
@@ -8769,7 +8769,7 @@ fn setting_value(id: SettingId, cfg: &Config) -> String {
                 format_duration_label(cfg.overlay.duration_ms)
             }
         }
-        // The painted row is the bare "Preview Notification" button.
+        // The painted row is the bare "Preview track pill" button.
         SettingId::ShowSample => String::new(),
         // The Layout row is a segmented control: the painted row carries no
         // value text (the segments show it), so the UIA name is the label
@@ -9610,7 +9610,7 @@ mod tests {
             row_index: 3,
             sub: SettingSub::None,
             rect,
-            name: format!("Notifications: {}", if toggle { "On" } else { "Off" }),
+            name: format!("Track pills: {}", if toggle { "On" } else { "Off" }),
             control_type: UIA_CheckBoxControlTypeId,
             toggle: Some(toggle),
             runtime_id: setting_runtime_id(3, SettingSub::None),
@@ -9647,7 +9647,7 @@ mod tests {
         );
         assert_eq!(
             variant_bstr(&unsafe { provider.GetPropertyValue(UIA_NamePropertyId) }.unwrap()),
-            "Notifications: On"
+            "Track pills: On"
         );
 
         // The toggle flips and a scroll/DPI rebuild moves the control (rect
@@ -9675,7 +9675,7 @@ mod tests {
         );
         assert_eq!(
             variant_bstr(&unsafe { provider.GetPropertyValue(UIA_NamePropertyId) }.unwrap()),
-            "Notifications: Off",
+            "Track pills: Off",
             "no stale name after the toggle"
         );
 
@@ -9727,9 +9727,9 @@ mod tests {
 
         // Toggles: label + ON/OFF, word-for-word the painted values.
         cfg.behavior.notifications_enabled = true;
-        assert_eq!(setting_row_name(SettingId::Notifications, &cfg), "Notifications: ON");
+        assert_eq!(setting_row_name(SettingId::Notifications, &cfg), "Track pills: ON");
         cfg.behavior.notifications_enabled = false;
-        assert_eq!(setting_row_name(SettingId::Notifications, &cfg), "Notifications: OFF");
+        assert_eq!(setting_row_name(SettingId::Notifications, &cfg), "Track pills: OFF");
         cfg.overlay.dismiss_on_hover = true;
         assert_eq!(
             setting_row_name(SettingId::DismissOnHover, &cfg),

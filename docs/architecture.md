@@ -32,7 +32,7 @@ the top of the screen when the track or the playback state changes.
 
 ## Overlay
 
-The overlay owns one local passive status state that is deliberately **not** a `MediaEvent`, but that state is presented only by `PersistentCompact`. Expanded, Compact, and Auto are transient notification layouts and return to `Hidden` after their last notification settles. In Persistent Compact, startup/no-media renders a compact `No media playing` card; when notifications are disabled (or both notification event types are disabled) the same card reads `Notifications paused` instead. The passive status has no dismiss deadline, progress animation, comet, marquee, or hover action. Real SMTC events replace it immediately, and the correct passive/media state is restored after any configured fullscreen/listed-foreground suppression clears. Keeping this state local prevents synthetic status from entering history, deduplication, source-ledger, or worker transport semantics.
+The overlay owns one local passive status state that is deliberately **not** a `MediaEvent`, but that state is presented only by `PersistentCompact`. Expanded, Compact, and Auto are transient pill layouts and return to `Hidden` after their last pill settles. In Persistent Compact, startup/no-media renders a compact `No media playing` card; when track pills are disabled (or both track pill event types are disabled) the same card reads `Track pills paused` instead. The passive status has no dismiss deadline, progress animation, comet, marquee, or hover action. Real SMTC events replace it immediately, and the correct passive/media state is restored after any configured fullscreen/listed-foreground suppression clears. Keeping this state local prevents synthetic status from entering history, deduplication, source-ledger, or worker transport semantics.
 
 
 ## Threading model
@@ -78,7 +78,7 @@ after one hung shell call)
   (5 s → 60 s); a worker that runs for two minutes resets the failure
   counter. After five consecutive failures of any kind — spawn, exit, or
   stall — the supervisor stops restarting, logs, and sends one `WorkerFailed`
-  event (history row + tray note): media notifications will not resume until
+  event (history row + tray note): track pills will not resume until
   the app restarts. A hung worker is never forcibly terminated or joined while
   blocked in COM. Every abandoned worker is charged to a process-lifetime
   `MAX_LEAKED_WORKERS` budget that never resets; once exhausted, SMTC remains
@@ -232,7 +232,7 @@ multiple times per second for a single visual change. The worker:
    same read reports what is already playing at startup.
 
 The overlay holds a small pending queue (cap 4): while a pill is on screen the
-next notification waits for the current one to collapse, so simultaneous
+next pill waits for the current one to collapse, so simultaneous
 events from different sources show one after another instead of clobbering
 each other. At the cap, the oldest *unshown* queued event is dropped in favor
 of the incoming one; the pill on screen is never pulled.
@@ -244,13 +244,13 @@ shows the last track.
 disappears from the list (the worker emits `SourceGone`) or it is removed from
 the allow-list / evicted as churning — the overlay retires it: its content is
 removed from the pill, the persistent-compact resume hold, the settings sample
-pill, and any queued notification (a queued event from a source that settled
+pill, and any queued pill (a queued event from a source that settled
 before its turn is dropped by the queue's SourceGone pre-gate, never shown).
 If the retiring source's content was on the pill, the overlay may swap it: the
 successor is the most recent cached track of a source whose last known
 playback state is **Playing**, chosen from a per-source playback-state ledger
 (fed by `TrackChanged` snapshots and `PlaybackStateChanged` events — updated
-even while notifications are disabled, capped at 64 entries, evicting Stopped
+even while track pills are disabled, capped at 64 entries, evicting Stopped
 entries first). Paused, stopped, or unknown sources never qualify: a settle
 with nothing actually playing hides the pill instead of announcing stale
 "now playing" content, and a live source re-shows the pill on its own next
@@ -361,7 +361,7 @@ pill's steady-state render load to about a quarter (the period is
 additionally capped by `max_tick_hz`). A fully static pill drops to a coarse
 250 ms tick — the dismiss countdown and hover polling do not need frame rate
 — and the pill repaints only while animating or marquee-scrolling; a static
-pill does no per-frame drawing. Queueing a newer notification caps the
+pill does no per-frame drawing. Queueing a newer pill caps the
 remaining display time at 500 ms. What hovering does to the pill is described
 in "Hover behavior" below.
 
@@ -424,7 +424,7 @@ toggles `dismiss_on_hover` and `expand_compact_on_hover`:
   the dismissal clock to the full configured duration. The morph-origin
   expanded state is an interaction: while the cursor stays on it, its
   countdown is deferred (`held`), so it is never dismissed mid-read, and a
-  queued notification waits with it (updates route in place — `held_expanded`
+  queued pill waits with it (updates route in place — `held_expanded`
   gives the event-receiving paths the same hold decision between ticks).
   Leaving — mid-morph or after the pin — runs the collapse leg back to
   compact and resets the countdown to the full duration. With
@@ -618,7 +618,7 @@ switching between two panes:
   transition is recorded, and highlighting marks the rows that reached the
   pill: a tracked source's redundant re-report (the state the activity
   already displays — exactly what the overlay suppresses) records grey like
-  a rejected session, and while notifications are off nothing reaches the
+  a rejected session, and while track pills are off nothing reaches the
   pill, so every row records grey. A native `TOOLTIPS_CLASSW` control shows
   hover details in **track mode**: one `TTF_TRACK | TTF_ABSOLUTE` tool is
   registered against the main window, and the window's own hover poll
@@ -630,7 +630,7 @@ switching between two panes:
   current track's details). The control's own hit-testing and mouse
   tracking are never relied on.
 - **Settings** — cards mirroring the tray menu and `[behavior]`/`[overlay]`
-  config: notifications toggle, duration presets and the respect-system-
+  config: track pills toggle, duration presets and the respect-system-
   duration toggle, start-on-login, close-to-tray, allowed apps, auto-compact
   apps, pinned source, layout, expanded + compact position anchors with
   Reset/Adjust, hover toggles (dismiss on hover, expand compact on hover),
