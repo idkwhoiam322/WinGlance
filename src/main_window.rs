@@ -455,6 +455,46 @@ impl SaveFailKind {
     }
 }
 
+/// Why a Copy logs attempt failed. The detailed source string is for the
+/// debug log; the tray note maps only the category so recovery advice is
+/// truthful instead of blaming a busy clipboard for every cause.
+#[derive(Debug, PartialEq, Eq)]
+enum LogsCopyError {
+    LogRead(String),
+    ClipboardBusy(String),
+    ClipboardWriteFailed(String),
+}
+
+/// User-facing tray note for a failed Copy logs attempt, one per cause.
+fn logs_copy_failure_note(error: &LogsCopyError) -> String {
+    match error {
+        LogsCopyError::LogRead(_) => {
+            "Copying the log failed — the live log could not be read. Use Open logs to check the logs folder."
+                .to_string()
+        }
+        LogsCopyError::ClipboardBusy(_) => "Copying the log failed — the clipboard may be busy; try again.".to_string(),
+        LogsCopyError::ClipboardWriteFailed(_) => {
+            "Copying the log failed — the clipboard could not be written. Try again.".to_string()
+        }
+    }
+}
+
+/// Logs the detailed cause once and surfaces the matching concise tray note.
+fn report_logs_copy_failure(hwnd: HWND, error: &LogsCopyError) {
+    match error {
+        LogsCopyError::LogRead(detail) => debug!("copy logs: reading the live log failed: {detail}"),
+        LogsCopyError::ClipboardBusy(detail) => debug!("copy logs: OpenClipboard failed: {detail}"),
+        LogsCopyError::ClipboardWriteFailed(detail) => debug!("copy logs: clipboard write failed: {detail}"),
+    }
+    show_tray_note(hwnd, "WinGlance", &logs_copy_failure_note(error), NIIF_ERROR);
+}
+
+/// Reads the live log for Copy logs, distinguishing an unreadable or
+/// non-UTF-8 file from clipboard failures.
+fn read_live_log_text(path: &std::path::Path) -> Result<String, LogsCopyError> {
+    std::fs::read_to_string(path).map_err(|error| LogsCopyError::LogRead(format!("reading {path:?}: {error}")))
+}
+
 /// Settings rows: section headers with label-left / control-right card rows.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum SettingId {
@@ -5113,52 +5153,45 @@ impl MainWindowState {
     }
 
     /// Copies the current run's log file to the clipboard (UTF-16 with per-line
-    /// newlines preserved) and shows a transient "Copied" state. Returns
-    /// whether the copy landed, so a failed click can surface feedback
-    /// instead of doing nothing visible.
-    fn copy_logs(&mut self) -> bool {
+    /// newlines preserved) and shows a transient "Copied" state. Returns the
+    /// typed failure cause so the caller can log the detail and surface a
+    /// matching tray note.
+    fn copy_logs(&mut self) -> Result<(), LogsCopyError> {
         let path = self.cfg().logs_dir().join("log-Live.log");
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(error) => {
-                debug!("copy logs: reading {path:?} failed: {error}");
-                return false;
-            }
-        };
+        let text = read_live_log_text(&path)?;
         let clipboard = wide(&text);
         let bytes = clipboard.len() * 2;
 
-        let ok = unsafe {
-            if OpenClipboard(None).is_err() {
-                debug!("copy logs: OpenClipboard failed");
-                return false;
-            }
-            let _ = EmptyClipboard();
-            let ok = GlobalAlloc(GMEM_MOVEABLE, bytes).is_ok_and(|hmem| {
+        unsafe {
+            OpenClipboard(None).map_err(|error| LogsCopyError::ClipboardBusy(format!("OpenClipboard: {error}")))?;
+            let result = (|| -> Result<(), LogsCopyError> {
+                let _ = EmptyClipboard();
+                let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes).map_err(|error| {
+                    LogsCopyError::ClipboardWriteFailed(format!("GlobalAlloc({bytes}) failed: {error}"))
+                })?;
                 let ptr = GlobalLock(hmem);
                 if ptr.is_null() {
                     // Lock failed: the buffer was never written, so it must
                     // not reach the clipboard (it would hold uninitialized
                     // bytes and the UI would report "Copied" on garbage).
                     let _ = global_free(hmem);
-                    return false;
+                    return Err(LogsCopyError::ClipboardWriteFailed(
+                        "GlobalLock returned null".to_string(),
+                    ));
                 }
                 std::ptr::copy_nonoverlapping(clipboard.as_ptr(), ptr.cast(), clipboard.len());
                 let _ = GlobalUnlock(hmem);
-                if set_clipboard_data(CF_UNICODETEXT.0 as u32, HANDLE(hmem.0)).is_ok() {
-                    true
-                } else {
+                if let Err(error) = set_clipboard_data(CF_UNICODETEXT.0 as u32, HANDLE(hmem.0)) {
                     // Transfer failed; the memory is still ours to release.
                     let _ = global_free(hmem);
-                    false
+                    return Err(LogsCopyError::ClipboardWriteFailed(format!(
+                        "SetClipboardData failed: {error}"
+                    )));
                 }
-            });
+                Ok(())
+            })();
             let _ = CloseClipboard();
-            ok
-        };
-        if !ok {
-            debug!("copy logs: clipboard set failed");
-            return false;
+            result?;
         }
 
         self.logs_copied_at = Some(Instant::now());
@@ -5167,7 +5200,7 @@ impl MainWindowState {
             let _ = set_timer(self.hwnd, TIMER_LOGS_ID, 2000, None);
         }
         self.invalidate();
-        true
+        Ok(())
     }
 
     /// Opens `path` with the OS's default handler, from the UI thread, with a
@@ -7253,13 +7286,8 @@ fn perform_setting_action(hwnd: HWND, id: SettingId, row_index: usize, rect: &RE
             }
         }
         SettingAction::CopyLogs => {
-            if !state.copy_logs() {
-                show_tray_note(
-                    hwnd,
-                    "WinGlance",
-                    "Copying the log to the clipboard failed — the clipboard may be busy; try again.",
-                    NIIF_ERROR,
-                );
+            if let Err(error) = state.copy_logs() {
+                report_logs_copy_failure(hwnd, &error);
             }
         }
         SettingAction::OpenConfig => {
@@ -11328,6 +11356,55 @@ mod tests {
         assert_eq!(state.active_pane, Pane::Activity);
         assert_eq!(state.settings_keyboard_focus, None);
         assert_eq!(state.settings_pointer_hover, None);
+    }
+
+    #[test]
+    fn copy_logs_failures_map_to_distinct_truthful_notes() {
+        let read = logs_copy_failure_note(&LogsCopyError::LogRead("missing file".into()));
+        let busy = logs_copy_failure_note(&LogsCopyError::ClipboardBusy("access denied".into()));
+        let write = logs_copy_failure_note(&LogsCopyError::ClipboardWriteFailed("no memory".into()));
+
+        assert_ne!(read, busy);
+        assert_ne!(read, write);
+        assert_ne!(busy, write);
+        assert!(
+            read.contains("could not be read") && read.contains("logs folder"),
+            "a read failure must point at the logs folder, not the clipboard: {read}"
+        );
+        assert!(
+            !read.to_lowercase().contains("busy"),
+            "a read failure must not blame a busy clipboard"
+        );
+        assert!(
+            busy.to_lowercase().contains("clipboard") && busy.to_lowercase().contains("busy"),
+            "the busy clipboard note is reserved for OpenClipboard failure: {busy}"
+        );
+        assert!(
+            write.contains("could not be written") && !write.to_lowercase().contains("busy"),
+            "a clipboard write failure must not claim the clipboard is busy: {write}"
+        );
+    }
+
+    #[test]
+    fn read_live_log_text_distinguishes_missing_and_invalid_utf8() {
+        let guard = TempDir::new("copy-logs-read");
+        let missing = guard.dir.join("log-Live.log");
+        match read_live_log_text(&missing) {
+            Err(LogsCopyError::LogRead(detail)) => {
+                assert!(detail.contains("log-Live.log"), "detail names the path: {detail}");
+            }
+            other => panic!("a missing log must be a LogRead error, got {other:?}"),
+        }
+
+        // Logs are written as UTF-8; a non-UTF-8 snapshot is unreadable, not a
+        // clipboard failure.
+        std::fs::write(&missing, [0xff, 0xfe, 0x00]).unwrap();
+        match read_live_log_text(&missing) {
+            Err(LogsCopyError::LogRead(detail)) => {
+                assert!(detail.contains("log-Live.log"), "detail names the path: {detail}");
+            }
+            other => panic!("invalid UTF-8 must be a LogRead error, got {other:?}"),
+        }
     }
 
     #[test]
