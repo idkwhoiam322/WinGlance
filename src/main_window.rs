@@ -26,12 +26,15 @@ use log::{debug, error, info, warn};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::thread;
 use std::time::{Duration, Instant};
 use time::OffsetDateTime;
-use windows::Win32::Foundation::{COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CAPTION_COLOR, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BeginPaint, CLEARTYPE_QUALITY,
@@ -106,6 +109,10 @@ pub(crate) const WM_SETTINGS_FOCUS_MSG: u32 = WM_APP + 8;
 /// next message-loop turn lets the setting's specialized overlay push finish
 /// first, then forces one coherent repaint with a fresh dismiss deadline.
 pub(crate) const WM_SETTINGS_PREVIEW_MSG: u32 = WM_APP + 16;
+/// Posted by the Copy logs background worker after it stores the prepared
+/// clipboard snapshot (or its typed failure) in the shared result slot. The
+/// worker never touches window state or clipboard APIs directly.
+pub(crate) const WM_LOGS_COPY_RESULT_MSG: u32 = WM_APP + 17;
 const TRAY_ID: u32 = 1;
 /// Tray tooltip before the first track arrives (and for a track with no title).
 const TRAY_TIP_FALLBACK: &str = "WinGlance media overlay";
@@ -461,9 +468,81 @@ impl SaveFailKind {
 #[derive(Debug, PartialEq, Eq)]
 enum LogsCopyError {
     LogRead(String),
+    TooLarge { bytes: u64, limit: u64 },
     ClipboardBusy(String),
     ClipboardWriteFailed(String),
+    WorkerUnavailable(String),
 }
+
+/// Maximum raw live-log bytes copied into a clipboard snapshot, matching the
+/// logger's own file cap so Copy logs cannot outgrow the log it copies.
+const LOGS_COPY_MAX_BYTES: u64 = crate::logging::LIVE_LOG_CAP;
+/// Chunk size for the cancellable background log read.
+const LOGS_COPY_READ_CHUNK: usize = 32 * 1024;
+
+/// One in-flight Copy logs request: its generation stamps the worker's
+/// completion so a stale result can never overwrite a newer click, and the
+/// cancellation flag lets a superseded or torn-down request stop early.
+struct PendingLogsCopy {
+    generation: u64,
+    cancel: Arc<AtomicBool>,
+}
+
+/// A CF_UNICODETEXT `HGLOBAL` prepared off the UI thread and still owned by
+/// this process. On successful `SetClipboardData` the owner calls
+/// `relinquish`; otherwise `Drop` frees it, so every failure and cancellation
+/// path releases the block exactly once. The handle is kept as `isize` so the
+/// block can cross the worker-to-UI result slot.
+struct PreparedClipboardBlock {
+    handle: isize,
+}
+
+impl PreparedClipboardBlock {
+    fn raw_handle(&self) -> HANDLE {
+        HANDLE(self.handle as *mut c_void)
+    }
+
+    fn relinquish(mut self) {
+        self.handle = 0;
+    }
+
+    #[cfg(test)]
+    fn decode_for_test(&self) -> Vec<u16> {
+        let mut units = Vec::new();
+        unsafe {
+            let ptr = GlobalLock(HGLOBAL(self.handle as *mut c_void));
+            assert!(!ptr.is_null(), "prepared clipboard block must stay lockable");
+            let mut cursor = ptr.cast::<u16>();
+            while *cursor != 0 {
+                units.push(*cursor);
+                cursor = cursor.add(1);
+            }
+            let _ = GlobalUnlock(HGLOBAL(self.handle as *mut c_void));
+        }
+        units
+    }
+}
+
+impl Drop for PreparedClipboardBlock {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            unsafe {
+                let _ = global_free(HGLOBAL(self.handle as *mut c_void));
+            }
+        }
+    }
+}
+
+/// Result handed from the Copy logs worker to the UI thread.
+enum LogsCopyOutcome {
+    Ready(PreparedClipboardBlock),
+    Failed(LogsCopyError),
+}
+
+/// Latest worker result plus its request generation. Workers only replace an
+/// older stored generation, so a late worker cannot overwrite a newer result
+/// before the UI thread drains the posted wake message.
+type LogsCopyResultSlot = Arc<Mutex<Option<(u64, LogsCopyOutcome)>>>;
 
 /// User-facing tray note for a failed Copy logs attempt, one per cause.
 fn logs_copy_failure_note(error: &LogsCopyError) -> String {
@@ -472,9 +551,16 @@ fn logs_copy_failure_note(error: &LogsCopyError) -> String {
             "Copying the log failed — the live log could not be read. Use Open logs to check the logs folder."
                 .to_string()
         }
+        LogsCopyError::TooLarge { .. } => format!(
+            "Copying the log failed — the live log exceeds the {} MiB copy limit.",
+            LOGS_COPY_MAX_BYTES / (1024 * 1024)
+        ),
         LogsCopyError::ClipboardBusy(_) => "Copying the log failed — the clipboard may be busy; try again.".to_string(),
         LogsCopyError::ClipboardWriteFailed(_) => {
             "Copying the log failed — the clipboard could not be written. Try again.".to_string()
+        }
+        LogsCopyError::WorkerUnavailable(_) => {
+            "Copying the log failed — the background copy could not start. Try again.".to_string()
         }
     }
 }
@@ -483,16 +569,243 @@ fn logs_copy_failure_note(error: &LogsCopyError) -> String {
 fn report_logs_copy_failure(hwnd: HWND, error: &LogsCopyError) {
     match error {
         LogsCopyError::LogRead(detail) => debug!("copy logs: reading the live log failed: {detail}"),
+        LogsCopyError::TooLarge { bytes, limit } => {
+            debug!("copy logs: live log is {bytes} bytes, above the {limit}-byte cap")
+        }
         LogsCopyError::ClipboardBusy(detail) => debug!("copy logs: OpenClipboard failed: {detail}"),
         LogsCopyError::ClipboardWriteFailed(detail) => debug!("copy logs: clipboard write failed: {detail}"),
+        LogsCopyError::WorkerUnavailable(detail) => {
+            debug!("copy logs: background copy could not start: {detail}")
+        }
     }
     show_tray_note(hwnd, "WinGlance", &logs_copy_failure_note(error), NIIF_ERROR);
 }
 
-/// Reads the live log for Copy logs, distinguishing an unreadable or
-/// non-UTF-8 file from clipboard failures.
-fn read_live_log_text(path: &std::path::Path) -> Result<String, LogsCopyError> {
-    std::fs::read_to_string(path).map_err(|error| LogsCopyError::LogRead(format!("reading {path:?}: {error}")))
+/// How long the "Copied" button feedback stays visible, in milliseconds.
+const LOGS_COPIED_FEEDBACK_MS: u32 = 2000;
+const LOGS_COPIED_FEEDBACK: Duration = Duration::from_millis(LOGS_COPIED_FEEDBACK_MS as u64);
+
+/// Remaining milliseconds before the "Copied" feedback should clear. A timer
+/// message queued for an earlier copy must re-arm for the newer feedback
+/// instead of clearing it early, so this returns `None` only once the full
+/// window has elapsed.
+fn logs_copied_feedback_remaining(elapsed: Duration) -> Option<u32> {
+    let remaining = LOGS_COPIED_FEEDBACK.checked_sub(elapsed)?;
+    if remaining.is_zero() {
+        return None;
+    }
+    Some(u32::try_from(remaining.as_millis()).unwrap_or(u32::MAX).max(1))
+}
+
+/// Button label for the Copy logs control: an in-flight request owns the
+/// label until its own completion applies.
+fn logs_copy_button_label(pending: bool, copied: bool) -> &'static str {
+    if pending {
+        "Copying…"
+    } else if copied {
+        "Copied"
+    } else {
+        "Copy logs"
+    }
+}
+
+/// Reads at most `max_bytes` of `path` in cancellable chunks. Returns
+/// `Ok(None)` when cancelled before the snapshot completes, `TooLarge` when
+/// the file exceeds `max_bytes`, and `LogRead` for open/read failures.
+fn read_log_snapshot(path: &Path, max_bytes: u64, cancel: &AtomicBool) -> Result<Option<Vec<u8>>, LogsCopyError> {
+    let mut file =
+        std::fs::File::open(path).map_err(|error| LogsCopyError::LogRead(format!("opening {path:?}: {error}")))?;
+    let declared = file.metadata().ok().map(|meta| meta.len());
+    if let Some(bytes) = declared
+        && bytes > max_bytes
+    {
+        return Err(LogsCopyError::TooLarge {
+            bytes,
+            limit: max_bytes,
+        });
+    }
+    let reserve = usize::try_from(declared.unwrap_or(0).min(max_bytes)).unwrap_or(usize::MAX);
+    let mut snapshot = Vec::with_capacity(reserve);
+    let mut chunk = [0u8; LOGS_COPY_READ_CHUNK];
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let read = file
+            .read(&mut chunk)
+            .map_err(|error| LogsCopyError::LogRead(format!("reading {path:?}: {error}")))?;
+        if read == 0 {
+            break;
+        }
+        let used = (snapshot.len() as u64).saturating_add(read as u64);
+        if used > max_bytes {
+            return Err(LogsCopyError::TooLarge {
+                bytes: used,
+                limit: max_bytes,
+            });
+        }
+        snapshot.extend_from_slice(&chunk[..read]);
+    }
+    Ok(Some(snapshot))
+}
+
+/// Builds the NUL-terminated UTF-16 clipboard block for `text` off the UI
+/// thread, matching `wide` semantics (interior NULs become U+FFFD) without an
+/// intermediate `Vec<u16>` copy. The returned block frees its `HGLOBAL` on
+/// drop until the UI thread transfers ownership to the clipboard.
+fn prepare_clipboard_block(text: &str) -> Result<PreparedClipboardBlock, LogsCopyError> {
+    let units = text.encode_utf16().count() + 1;
+    let bytes = units
+        .checked_mul(2)
+        .ok_or_else(|| LogsCopyError::ClipboardWriteFailed("UTF-16 clipboard block size overflowed".to_string()))?;
+    let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) }
+        .map_err(|error| LogsCopyError::ClipboardWriteFailed(format!("GlobalAlloc({bytes}) failed: {error}")))?;
+    let ptr = unsafe { GlobalLock(hmem) };
+    if ptr.is_null() {
+        unsafe {
+            let _ = global_free(hmem);
+        }
+        return Err(LogsCopyError::ClipboardWriteFailed(
+            "GlobalLock returned null".to_string(),
+        ));
+    }
+    unsafe {
+        let mut out = ptr.cast::<u16>();
+        for unit in text.encode_utf16() {
+            *out = if unit == 0 { 0xFFFD } else { unit };
+            out = out.add(1);
+        }
+        *out = 0;
+        let _ = GlobalUnlock(hmem);
+    }
+    Ok(PreparedClipboardBlock {
+        handle: hmem.0 as isize,
+    })
+}
+
+/// Worker body: bounded snapshot read, UTF-8 validation, and UTF-16 clipboard
+/// block preparation. `Ok(None)` means a newer request superseded this one.
+fn prepare_logs_clipboard(
+    path: &Path,
+    max_bytes: u64,
+    cancel: &AtomicBool,
+) -> Result<Option<PreparedClipboardBlock>, LogsCopyError> {
+    let Some(bytes) = read_log_snapshot(path, max_bytes, cancel)? else {
+        return Ok(None);
+    };
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|error| LogsCopyError::LogRead(format!("live log is not valid UTF-8: {error}")))?;
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let block = prepare_clipboard_block(text)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    Ok(Some(block))
+}
+
+/// Stores `outcome` only when its generation is newer than any result already
+/// waiting, so the UI thread always drains the newest completion.
+fn store_logs_copy_result(
+    slot: &Mutex<Option<(u64, LogsCopyOutcome)>>,
+    generation: u64,
+    outcome: LogsCopyOutcome,
+) -> bool {
+    let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.as_ref().is_some_and(|(stored, _)| *stored >= generation) {
+        return false;
+    }
+    *guard = Some((generation, outcome));
+    true
+}
+
+/// Spawns the detached Copy logs worker. It never touches window state or
+/// clipboard ownership; completion is stored in the shared slot and posted to
+/// the UI thread via `WM_LOGS_COPY_RESULT_MSG`.
+fn spawn_logs_copy_worker(
+    hwnd: HWND,
+    path: PathBuf,
+    generation: u64,
+    cancel: Arc<AtomicBool>,
+    result: LogsCopyResultSlot,
+) -> Result<(), String> {
+    let hwnd_raw = hwnd.0 as isize;
+    let worker_cancel = Arc::clone(&cancel);
+    thread::Builder::new()
+        .name("WinGlance-copy-logs".to_string())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            if worker_cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let outcome = match prepare_logs_clipboard(&path, LOGS_COPY_MAX_BYTES, &worker_cancel) {
+                Ok(Some(block)) => LogsCopyOutcome::Ready(block),
+                Ok(None) => return,
+                Err(error) => LogsCopyOutcome::Failed(error),
+            };
+            if worker_cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            if !store_logs_copy_result(&result, generation, outcome) {
+                return;
+            }
+            let hwnd = HWND(hwnd_raw as *mut c_void);
+            if let Err(error) = unsafe { post_message(hwnd, WM_LOGS_COPY_RESULT_MSG, WPARAM(0), LPARAM(0)) } {
+                warn!("copy logs: posting the completion failed (request {generation}): {error}");
+            }
+        })
+        .map(|_| ())
+        .map_err(|error| format!("spawning background copy task: {error}"))
+}
+
+/// Final clipboard hand-off on the UI thread: the only thread allowed to open
+/// the clipboard and transfer the prepared `HGLOBAL`. On failure the block is
+/// freed by its `Drop`; on success ownership transfers to the clipboard.
+fn hand_off_clipboard_block(block: PreparedClipboardBlock) -> Result<(), LogsCopyError> {
+    unsafe {
+        OpenClipboard(None).map_err(|error| LogsCopyError::ClipboardBusy(format!("OpenClipboard: {error}")))?;
+        let _ = EmptyClipboard();
+        let result = set_clipboard_data(CF_UNICODETEXT.0 as u32, block.raw_handle())
+            .map_err(|error| LogsCopyError::ClipboardWriteFailed(format!("SetClipboardData failed: {error}")));
+        let _ = CloseClipboard();
+        result?;
+    }
+    block.relinquish();
+    Ok(())
+}
+
+/// Applies a worker completion on the UI thread: drops stale generations,
+/// hands a prepared block to the clipboard, updates the "Copied" feedback and
+/// timer, or logs and reports the typed failure.
+fn finish_logs_copy(state: &mut MainWindowState, hwnd: HWND, generation: u64, outcome: LogsCopyOutcome) {
+    let Some(outcome) = state.accept_logs_copy_completion(generation, outcome) else {
+        debug!("copy logs: ignoring stale completion for request {generation}");
+        return;
+    };
+    match outcome {
+        LogsCopyOutcome::Ready(block) => match hand_off_clipboard_block(block) {
+            Ok(()) => {
+                state.logs_copied_at = Some(Instant::now());
+                info!("copied the live log to the clipboard");
+                unsafe {
+                    let _ = set_timer(hwnd, TIMER_LOGS_ID, LOGS_COPIED_FEEDBACK_MS, None);
+                }
+                state.invalidate();
+            }
+            Err(error) => {
+                report_logs_copy_failure(hwnd, &error);
+                state.invalidate();
+            }
+        },
+        LogsCopyOutcome::Failed(error) => {
+            report_logs_copy_failure(hwnd, &error);
+            state.invalidate();
+        }
+    }
 }
 
 /// Settings rows: section headers with label-left / control-right card rows.
@@ -1472,8 +1785,18 @@ struct MainWindowState {
     /// Set when an event batch changed the list; the live tooltip re-renders
     /// once per batch instead of once per event.
     tooltips_dirty: bool,
-    /// Timestamp of the last "Copy logs" press, for the "Copied" feedback.
+    /// Timestamp of the last successful Copy logs completion, for the
+    /// "Copied" feedback.
     logs_copied_at: Option<Instant>,
+    /// In-flight Copy logs request (generation + cancellation flag), None
+    /// while idle. While Some(_), the button paints "Copying…".
+    logs_copy_request: Option<PendingLogsCopy>,
+    /// Monotonic Copy logs generation; each click supersedes the previous
+    /// request so only its own completion can update the button or timer.
+    logs_copy_generation: u64,
+    /// Completion slot written by the Copy logs worker before it posts
+    /// `WM_LOGS_COPY_RESULT_MSG`. Only the newest generation is retained.
+    logs_copy_result: LogsCopyResultSlot,
     /// Timestamp of the last "Open logs" press, for the "Opened" feedback.
     logs_opened_at: Option<Instant>,
     /// Timestamp of the last "Open config" press, for the "Opened" feedback.
@@ -1793,6 +2116,9 @@ impl MainWindowState {
             track_tool_registered: false,
             tooltips_dirty: false,
             logs_copied_at: None,
+            logs_copy_request: None,
+            logs_copy_generation: 0,
+            logs_copy_result: Arc::new(Mutex::new(None)),
             logs_opened_at: None,
             config_opened_at: None,
             config_status: None,
@@ -4381,9 +4707,7 @@ impl MainWindowState {
                             let (open_rect, copy_rect) = halve(&control_rect, gap);
                             let hovered_open = pointer_hover == Some((current_row, SettingSub::Open));
                             let hovered_copy = pointer_hover == Some((current_row, SettingSub::Copy));
-                            let copied = self
-                                .logs_copied_at
-                                .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+                            let copied = self.logs_copied_at.is_some_and(|t| t.elapsed() < LOGS_COPIED_FEEDBACK);
                             let opened = self
                                 .logs_opened_at
                                 .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
@@ -4397,11 +4721,12 @@ impl MainWindowState {
                                 scale,
                                 brushes,
                             );
+                            let label = logs_copy_button_label(self.logs_copy_request.is_some(), copied);
                             draw_small_button(
                                 &self.fonts,
                                 hdc,
                                 &copy_rect,
-                                if copied { "Copied" } else { "Copy logs" },
+                                label,
                                 accent,
                                 hovered_copy,
                                 scale,
@@ -5152,55 +5477,69 @@ impl MainWindowState {
         debug!("main window shown");
     }
 
-    /// Copies the current run's log file to the clipboard (UTF-16 with per-line
-    /// newlines preserved) and shows a transient "Copied" state. Returns the
-    /// typed failure cause so the caller can log the detail and surface a
-    /// matching tray note.
-    fn copy_logs(&mut self) -> Result<(), LogsCopyError> {
+    /// Supersedes any in-flight Copy logs request: the previous worker is
+    /// told to stop, the generation advances so its late completion is
+    /// ignored, and any prior "Copied" feedback is cleared for the new click.
+    fn begin_logs_copy_request(&mut self) -> u64 {
+        if let Some(previous) = self.logs_copy_request.take() {
+            previous.cancel.store(true, Ordering::Relaxed);
+        }
+        self.logs_copy_generation = self.logs_copy_generation.wrapping_add(1).max(1);
+        self.logs_copied_at = None;
+        self.logs_copy_generation
+    }
+
+    /// Starts an asynchronous copy of the current run's log file to the
+    /// clipboard (UTF-16 with per-line newlines preserved) and shows a
+    /// pending state until the worker completion returns. Reading, UTF-8
+    /// validation, and UTF-16 block preparation run off the UI thread; the
+    /// UI thread keeps only the final clipboard hand-off and "Copied" state.
+    /// A newer click cancels the previous request and bumps the generation
+    /// so only the latest completion can update the feedback or timer.
+    fn copy_logs(&mut self, hwnd: HWND) {
+        let generation = self.begin_logs_copy_request();
         let path = self.cfg().logs_dir().join("log-Live.log");
-        let text = read_live_log_text(&path)?;
-        let clipboard = wide(&text);
-        let bytes = clipboard.len() * 2;
-
-        unsafe {
-            OpenClipboard(None).map_err(|error| LogsCopyError::ClipboardBusy(format!("OpenClipboard: {error}")))?;
-            let result = (|| -> Result<(), LogsCopyError> {
-                let _ = EmptyClipboard();
-                let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes).map_err(|error| {
-                    LogsCopyError::ClipboardWriteFailed(format!("GlobalAlloc({bytes}) failed: {error}"))
-                })?;
-                let ptr = GlobalLock(hmem);
-                if ptr.is_null() {
-                    // Lock failed: the buffer was never written, so it must
-                    // not reach the clipboard (it would hold uninitialized
-                    // bytes and the UI would report "Copied" on garbage).
-                    let _ = global_free(hmem);
-                    return Err(LogsCopyError::ClipboardWriteFailed(
-                        "GlobalLock returned null".to_string(),
-                    ));
-                }
-                std::ptr::copy_nonoverlapping(clipboard.as_ptr(), ptr.cast(), clipboard.len());
-                let _ = GlobalUnlock(hmem);
-                if let Err(error) = set_clipboard_data(CF_UNICODETEXT.0 as u32, HANDLE(hmem.0)) {
-                    // Transfer failed; the memory is still ours to release.
-                    let _ = global_free(hmem);
-                    return Err(LogsCopyError::ClipboardWriteFailed(format!(
-                        "SetClipboardData failed: {error}"
-                    )));
-                }
-                Ok(())
-            })();
-            let _ = CloseClipboard();
-            result?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        match spawn_logs_copy_worker(
+            hwnd,
+            path,
+            generation,
+            Arc::clone(&cancel),
+            Arc::clone(&self.logs_copy_result),
+        ) {
+            Ok(()) => {
+                self.logs_copy_request = Some(PendingLogsCopy { generation, cancel });
+                self.invalidate();
+                debug!("copy logs: background snapshot started (request {generation})");
+            }
+            Err(detail) => {
+                let error = LogsCopyError::WorkerUnavailable(detail);
+                report_logs_copy_failure(hwnd, &error);
+                self.invalidate();
+            }
         }
+    }
 
-        self.logs_copied_at = Some(Instant::now());
-        info!("copied the live log to the clipboard");
-        unsafe {
-            let _ = set_timer(self.hwnd, TIMER_LOGS_ID, 2000, None);
+    /// Accepts a worker completion only when it belongs to the currently
+    /// pending request; anything else is stale and discarded.
+    fn accept_logs_copy_completion(&mut self, generation: u64, outcome: LogsCopyOutcome) -> Option<LogsCopyOutcome> {
+        if self
+            .logs_copy_request
+            .as_ref()
+            .is_none_or(|request| request.generation != generation)
+        {
+            return None;
         }
-        self.invalidate();
-        Ok(())
+        self.logs_copy_request = None;
+        Some(outcome)
+    }
+
+    /// Cancels any in-flight Copy logs request during window teardown so its
+    /// worker stops and a stale completion is never applied.
+    fn cancel_logs_copy(&mut self) {
+        if let Some(request) = self.logs_copy_request.take() {
+            request.cancel.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Opens `path` with the OS's default handler, from the UI thread, with a
@@ -5232,7 +5571,7 @@ impl MainWindowState {
 
     /// Opens the current run's log file (`log-Live.log`) in the default
     /// application registered for its extension (i.e. the user's preferred
-    /// text editor), mirroring `copy_logs`, which reads the same path. The OS
+    /// text editor), mirroring `copy_logs`, which snapshots the same path. The OS
     /// picks the handler; `ShellExecuteW` returns a value <= 32 on failure,
     /// which is surfaced to the debug log rather than the screen.
     fn open_logs(&self) -> bool {
@@ -7285,11 +7624,7 @@ fn perform_setting_action(hwnd: HWND, id: SettingId, row_index: usize, rect: &RE
                 );
             }
         }
-        SettingAction::CopyLogs => {
-            if let Err(error) = state.copy_logs() {
-                report_logs_copy_failure(hwnd, &error);
-            }
-        }
+        SettingAction::CopyLogs => state.copy_logs(hwnd),
         SettingAction::OpenConfig => {
             if state.open_config() {
                 state.config_opened_at = Some(Instant::now());
@@ -7494,7 +7829,8 @@ unsafe fn window_proc_body(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
         | PICKER_RESULT_MSG
         | AUTO_SOURCES_RESULT_MSG
         | PINNED_SOURCE_RESULT_MSG
-        | WM_SETTINGS_PREVIEW_MSG => dispatch_app_message(hwnd, message, wparam, lparam, state_ptr),
+        | WM_SETTINGS_PREVIEW_MSG
+        | WM_LOGS_COPY_RESULT_MSG => dispatch_app_message(hwnd, message, wparam, lparam, state_ptr),
         WM_DISPLAYCHANGE | WM_CLOSE | WM_SETTINGCHANGE | WM_DESTROY => {
             dispatch_window_state_message(hwnd, message, wparam, lparam, state_ptr)
         }
@@ -7687,8 +8023,19 @@ unsafe fn handle_logs_timer(
     }
     if !state_ptr.is_null() {
         let state = &mut *state_ptr;
-        state.logs_copied_at = None;
-        state.invalidate();
+        if let Some(copied_at) = state.logs_copied_at {
+            match logs_copied_feedback_remaining(copied_at.elapsed()) {
+                // A stale timer message from an earlier copy must not clear
+                // the newer "Copied" feedback: re-arm for the time still owed.
+                Some(remaining_ms) => unsafe {
+                    let _ = set_timer(hwnd, TIMER_LOGS_ID, remaining_ms, None);
+                },
+                None => {
+                    state.logs_copied_at = None;
+                    state.invalidate();
+                }
+            }
+        }
     }
     LRESULT(0)
 }
@@ -8365,8 +8712,31 @@ unsafe fn dispatch_app_message(
         AUTO_SOURCES_RESULT_MSG => handle_auto_sources_result_message(hwnd, message, wparam, lparam, state_ptr),
         PINNED_SOURCE_RESULT_MSG => handle_pinned_source_result_message(hwnd, message, wparam, lparam, state_ptr),
         WM_SETTINGS_PREVIEW_MSG => handle_settings_preview_message(state_ptr),
+        WM_LOGS_COPY_RESULT_MSG => handle_logs_copy_result_message(hwnd, message, wparam, lparam, state_ptr),
         _ => DefWindowProcW(hwnd, message, wparam, lparam),
     }
+}
+
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn handle_logs_copy_result_message(
+    hwnd: HWND,
+    _message: u32,
+    _wparam: WPARAM,
+    _lparam: LPARAM,
+    state_ptr: *mut MainWindowState,
+) -> LRESULT {
+    if !state_ptr.is_null() {
+        let state = &mut *state_ptr;
+        let result = state
+            .logs_copy_result
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some((generation, outcome)) = result {
+            finish_logs_copy(state, hwnd, generation, outcome);
+        }
+    }
+    LRESULT(0)
 }
 
 #[allow(unsafe_op_in_unsafe_fn)]
@@ -8720,6 +9090,11 @@ unsafe fn dispatch_nc_destroy_message(
                 let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(hwnd), IDLE_ART_TIMER_ID);
                 let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(hwnd), TIMER_OPENED_ID);
                 let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(hwnd), TRAY_RETRY_TIMER_ID);
+            }
+            // Stop any in-flight Copy logs worker before the state box is
+            // released; its completion slot is shared and stays safe.
+            if !state_ptr.is_null() {
+                (*state_ptr).cancel_logs_copy();
             }
             // Slot clear first, box second — the canonical order every window
             // applies via the shared helper.
@@ -11361,12 +11736,22 @@ mod tests {
     #[test]
     fn copy_logs_failures_map_to_distinct_truthful_notes() {
         let read = logs_copy_failure_note(&LogsCopyError::LogRead("missing file".into()));
+        let large = logs_copy_failure_note(&LogsCopyError::TooLarge {
+            bytes: LOGS_COPY_MAX_BYTES + 1,
+            limit: LOGS_COPY_MAX_BYTES,
+        });
         let busy = logs_copy_failure_note(&LogsCopyError::ClipboardBusy("access denied".into()));
         let write = logs_copy_failure_note(&LogsCopyError::ClipboardWriteFailed("no memory".into()));
+        let spawn = logs_copy_failure_note(&LogsCopyError::WorkerUnavailable("thread limit".into()));
 
-        assert_ne!(read, busy);
-        assert_ne!(read, write);
-        assert_ne!(busy, write);
+        let notes = [&read, &large, &busy, &write, &spawn];
+        for (i, a) in notes.iter().enumerate() {
+            for (j, b) in notes.iter().enumerate() {
+                if i != j {
+                    assert_ne!(a, b, "each failure cause must have its own tray note");
+                }
+            }
+        }
         assert!(
             read.contains("could not be read") && read.contains("logs folder"),
             "a read failure must point at the logs folder, not the clipboard: {read}"
@@ -11376,6 +11761,10 @@ mod tests {
             "a read failure must not blame a busy clipboard"
         );
         assert!(
+            large.contains("64 MiB") && large.contains("limit"),
+            "an oversize snapshot must state the copy limit: {large}"
+        );
+        assert!(
             busy.to_lowercase().contains("clipboard") && busy.to_lowercase().contains("busy"),
             "the busy clipboard note is reserved for OpenClipboard failure: {busy}"
         );
@@ -11383,28 +11772,175 @@ mod tests {
             write.contains("could not be written") && !write.to_lowercase().contains("busy"),
             "a clipboard write failure must not claim the clipboard is busy: {write}"
         );
+        assert!(
+            spawn.contains("background copy") && !spawn.to_lowercase().contains("busy"),
+            "a worker start failure must name the background copy, not the clipboard: {spawn}"
+        );
     }
 
     #[test]
-    fn read_live_log_text_distinguishes_missing_and_invalid_utf8() {
-        let guard = TempDir::new("copy-logs-read");
-        let missing = guard.dir.join("log-Live.log");
-        match read_live_log_text(&missing) {
+    fn logs_copy_snapshot_is_bounded_validated_and_cancellable() {
+        let guard = TempDir::new("copy-logs-snapshot");
+        let path = guard.dir.join("log-Live.log");
+        let cancel = AtomicBool::new(false);
+
+        // Missing file: LogRead with the path detail.
+        match read_log_snapshot(&path, LOGS_COPY_MAX_BYTES, &cancel) {
             Err(LogsCopyError::LogRead(detail)) => {
                 assert!(detail.contains("log-Live.log"), "detail names the path: {detail}");
             }
-            other => panic!("a missing log must be a LogRead error, got {other:?}"),
+            _ => panic!("a missing log must be a LogRead error"),
         }
 
-        // Logs are written as UTF-8; a non-UTF-8 snapshot is unreadable, not a
-        // clipboard failure.
-        std::fs::write(&missing, [0xff, 0xfe, 0x00]).unwrap();
-        match read_live_log_text(&missing) {
-            Err(LogsCopyError::LogRead(detail)) => {
-                assert!(detail.contains("log-Live.log"), "detail names the path: {detail}");
+        std::fs::write(&path, b"hello").unwrap();
+        assert_eq!(
+            read_log_snapshot(&path, 5, &cancel).unwrap(),
+            Some(b"hello".to_vec()),
+            "a log exactly at the limit must succeed"
+        );
+        match read_log_snapshot(&path, 4, &cancel) {
+            Err(LogsCopyError::TooLarge { bytes, limit }) => {
+                assert_eq!(bytes, 5);
+                assert_eq!(limit, 4);
             }
-            other => panic!("invalid UTF-8 must be a LogRead error, got {other:?}"),
+            _ => panic!("a log above the snapshot limit must be rejected as TooLarge"),
         }
+
+        // Cancellation before the read completes returns no snapshot, not an error.
+        cancel.store(true, Ordering::Relaxed);
+        assert_eq!(read_log_snapshot(&path, 5, &cancel).unwrap(), None);
+        cancel.store(false, Ordering::Relaxed);
+
+        // Non-UTF-8 content is a read-side error, not a clipboard failure.
+        std::fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
+        match prepare_logs_clipboard(&path, LOGS_COPY_MAX_BYTES, &cancel) {
+            Err(LogsCopyError::LogRead(detail)) => {
+                assert!(
+                    detail.contains("UTF-8"),
+                    "detail explains the encoding failure: {detail}"
+                );
+            }
+            _ => panic!("invalid UTF-8 must be a LogRead error"),
+        }
+    }
+
+    #[test]
+    fn logs_copy_clipboard_block_matches_wide_semantics() {
+        // Interior NULs become U+FFFD, the terminator stays a single NUL, and
+        // non-BMP text is encoded as a UTF-16 surrogate pair like `wide`.
+        let block = prepare_clipboard_block("ab\0cd \u{1F600}").expect("clipboard block allocates");
+        assert_eq!(
+            block.decode_for_test(),
+            [
+                b'a' as u16,
+                b'b' as u16,
+                0xFFFD,
+                b'c' as u16,
+                b'd' as u16,
+                b' ' as u16,
+                0xD83D,
+                0xDE00
+            ]
+        );
+        // Dropping the unconsumed block frees the HGLOBAL without touching
+        // the clipboard.
+    }
+
+    #[test]
+    fn logs_copy_generation_ignores_stale_completions_and_cancel_flags_request() {
+        let mut state = headless_main_window_state();
+        let cancel = Arc::new(AtomicBool::new(false));
+        state.logs_copy_request = Some(PendingLogsCopy {
+            generation: 2,
+            cancel: Arc::clone(&cancel),
+        });
+
+        let stale =
+            state.accept_logs_copy_completion(1, LogsCopyOutcome::Failed(LogsCopyError::LogRead("stale".into())));
+        assert!(stale.is_none(), "a stale completion must be discarded");
+        assert_eq!(
+            state.logs_copy_request.as_ref().map(|request| request.generation),
+            Some(2),
+            "a stale completion must not clear the newer pending request"
+        );
+
+        let current =
+            state.accept_logs_copy_completion(2, LogsCopyOutcome::Failed(LogsCopyError::LogRead("current".into())));
+        assert!(current.is_some(), "the active request's completion must apply");
+        assert!(state.logs_copy_request.is_none(), "applying clears the pending request");
+
+        // Teardown cancellation flags the in-flight worker and clears pending.
+        state.logs_copy_request = Some(PendingLogsCopy {
+            generation: 3,
+            cancel: Arc::clone(&cancel),
+        });
+        state.cancel_logs_copy();
+        assert!(cancel.load(Ordering::Relaxed), "cancel signals the worker token");
+        assert!(state.logs_copy_request.is_none());
+    }
+
+    #[test]
+    fn logs_copy_new_request_supersedes_pending_and_clears_copied_feedback() {
+        let mut state = headless_main_window_state();
+        let cancel = Arc::new(AtomicBool::new(false));
+        state.logs_copy_generation = 1;
+        state.logs_copy_request = Some(PendingLogsCopy {
+            generation: 1,
+            cancel: Arc::clone(&cancel),
+        });
+        state.logs_copied_at = Some(Instant::now());
+
+        assert_eq!(state.begin_logs_copy_request(), 2);
+        assert!(
+            cancel.load(Ordering::Relaxed),
+            "the superseded request must be cancelled"
+        );
+        assert!(
+            state.logs_copy_request.is_none(),
+            "the old request must no longer be pending"
+        );
+        assert!(
+            state.logs_copied_at.is_none(),
+            "a new attempt clears the previous Copied label"
+        );
+    }
+
+    #[test]
+    fn logs_copy_result_slot_keeps_newest_generation() {
+        let slot = Mutex::new(None);
+        assert!(store_logs_copy_result(
+            &slot,
+            2,
+            LogsCopyOutcome::Failed(LogsCopyError::LogRead("new".into()))
+        ));
+        assert!(
+            !store_logs_copy_result(&slot, 1, LogsCopyOutcome::Failed(LogsCopyError::LogRead("old".into()))),
+            "an older worker must not overwrite the newer result"
+        );
+        let guard = slot.lock().unwrap();
+        match guard.as_ref() {
+            Some((generation, LogsCopyOutcome::Failed(LogsCopyError::LogRead(detail)))) => {
+                assert_eq!(*generation, 2);
+                assert_eq!(detail, "new");
+            }
+            _ => panic!("newest result must remain in the slot"),
+        }
+    }
+
+    #[test]
+    fn logs_copy_button_label_shows_pending_before_copied() {
+        assert_eq!(logs_copy_button_label(true, false), "Copying…");
+        assert_eq!(logs_copy_button_label(true, true), "Copying…");
+        assert_eq!(logs_copy_button_label(false, true), "Copied");
+        assert_eq!(logs_copy_button_label(false, false), "Copy logs");
+    }
+
+    #[test]
+    fn stale_copied_timer_rearms_for_newer_feedback() {
+        assert_eq!(logs_copied_feedback_remaining(Duration::from_millis(500)), Some(1500));
+        assert_eq!(logs_copied_feedback_remaining(Duration::from_millis(1999)), Some(1));
+        assert_eq!(logs_copied_feedback_remaining(Duration::from_millis(2000)), None);
+        assert_eq!(logs_copied_feedback_remaining(Duration::from_secs(5)), None);
     }
 
     #[test]

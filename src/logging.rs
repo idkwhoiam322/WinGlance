@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 /// this cap. Earlier diagnostics are never erased to make room for later ones.
 /// The in-app restart path preserves the file and continues using its remaining
 /// capacity.
-const LIVE_LOG_CAP: u64 = 64 * 1024 * 1024;
+pub(crate) const LIVE_LOG_CAP: u64 = 64 * 1024 * 1024;
 
 /// Opens the live log for a launch. With `preserve` set (the in-app "Restart
 /// app" reload path) an existing file is appended to instead of truncated, so
