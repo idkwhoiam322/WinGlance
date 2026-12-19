@@ -1043,6 +1043,7 @@ impl SelectedObjectGuard {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn is_restored(&self) -> bool {
         self.restored
     }
