@@ -1391,8 +1391,13 @@ struct MainWindowState {
     /// the accent.
     accent_palette_source: Option<crate::palette::Palette>,
     active_pane: Pane,
-    /// Hovered settings row (row index, sub-control) for highlight.
-    settings_hover: Option<(usize, SettingSub)>,
+    /// Hovered settings control (row index, sub-control) under the pointer
+    /// for highlight. Pointer hover is independent from keyboard focus.
+    settings_pointer_hover: Option<(usize, SettingSub)>,
+    /// Keyboard focus cursor in the Settings pane (row index, sub-control).
+    /// Drives the focus outline, keyboard navigation, and UIA focus reporting;
+    /// pointer movement and pointer leave never clear it.
+    settings_keyboard_focus: Option<(usize, SettingSub)>,
     /// Vertical scroll offset (client pixels) for the Settings pane. Every
     /// settings layout rect is shifted up by this amount, so all controls stay
     /// reachable on a small viewport. Zero when the content fits.
@@ -1736,7 +1741,8 @@ impl MainWindowState {
             accent_art_source: None,
             accent_palette_source: None,
             active_pane: Pane::Activity,
-            settings_hover: None,
+            settings_pointer_hover: None,
+            settings_keyboard_focus: None,
             settings_scroll_y: 0,
             settings_layout_cache: RefCell::new(None),
             tooltip_ctrl: HWND::default(),
@@ -3612,7 +3618,8 @@ impl MainWindowState {
         invalid: &RECT,
     ) {
         // Read the config once per paint instead of ~10 lock acquisitions,
-        // and snapshot the hover/flag state so the row loop stays pure.
+        // and snapshot the pointer-hover/keyboard-focus/flag state so the row
+        // loop stays pure.
         let cfg = self.cfg();
         // The effective Settings color set: AA-lifted state text normally,
         // system colors under a high-contrast theme.
@@ -3628,7 +3635,8 @@ impl MainWindowState {
         };
         let notifications_enabled = cfg.behavior.notifications_enabled;
         let metrolist_cover_fallback = cfg.behavior.metrolist_cover_fallback;
-        let settings_hover = self.settings_hover;
+        let pointer_hover = self.settings_pointer_hover;
+        let keyboard_focus = self.settings_keyboard_focus;
         let duration_ms = cfg.overlay.duration_ms;
         // The value the pill actually applies: while
         // `respect_system_message_duration` is on, the effective duration is
@@ -3719,7 +3727,7 @@ impl MainWindowState {
                     if !rects_intersect(invalid, rect) {
                         continue;
                     }
-                    let hovered_row = settings_hover.is_some_and(|(r, _)| r == current_row);
+                    let hovered_row = pointer_hover.is_some_and(|(r, _)| r == current_row);
                     let split = row_split(rect, scale);
                     let label_rect = split.label;
                     let control_rect = split.control;
@@ -3980,7 +3988,7 @@ impl MainWindowState {
                             for (i, seg) in segments.iter().enumerate() {
                                 let is_custom = i == 4;
                                 let active = if is_custom { !exact } else { duration_ms == values[i] };
-                                let seg_hovered = settings_hover == Some((current_row, SettingSub::Seg(i)));
+                                let seg_hovered = pointer_hover == Some((current_row, SettingSub::Seg(i)));
                                 unsafe {
                                     let _ = FillRect(hdc, seg, if active { brushes.accent } else { brushes.border });
                                 }
@@ -4047,7 +4055,7 @@ impl MainWindowState {
                             let labels = ["Expanded", "Compact", "Auto", "Persistent Compact"];
                             for (i, seg) in segments.iter().enumerate() {
                                 let active = layout_mode == values[i];
-                                let seg_hovered = settings_hover == Some((current_row, SettingSub::Seg(i)));
+                                let seg_hovered = pointer_hover == Some((current_row, SettingSub::Seg(i)));
                                 unsafe {
                                     let _ = FillRect(hdc, seg, if active { brushes.accent } else { brushes.border });
                                 }
@@ -4117,7 +4125,7 @@ impl MainWindowState {
                                 false,
                                 false,
                             );
-                            let reset_hovered = settings_hover == Some((current_row, SettingSub::Reset));
+                            let reset_hovered = pointer_hover == Some((current_row, SettingSub::Reset));
                             draw_small_button(
                                 &self.fonts,
                                 hdc,
@@ -4132,7 +4140,7 @@ impl MainWindowState {
                             // Anchor segments + Adjust button row
                             for (i, seg) in parts.anchors.iter().enumerate() {
                                 let active = active_anchor == Some(i);
-                                let seg_hovered = settings_hover == Some((current_row, SettingSub::Anchor(i)));
+                                let seg_hovered = pointer_hover == Some((current_row, SettingSub::Anchor(i)));
                                 draw_segment_button(
                                     &self.fonts,
                                     hdc,
@@ -4145,7 +4153,7 @@ impl MainWindowState {
                                     colors,
                                 );
                             }
-                            let adjust_hovered = settings_hover == Some((current_row, SettingSub::Adjust));
+                            let adjust_hovered = pointer_hover == Some((current_row, SettingSub::Adjust));
                             unsafe {
                                 let _ = FillRect(
                                     hdc,
@@ -4231,7 +4239,7 @@ impl MainWindowState {
                                 false,
                                 false,
                             );
-                            let reset_hovered = settings_hover == Some((current_row, SettingSub::Reset));
+                            let reset_hovered = pointer_hover == Some((current_row, SettingSub::Reset));
                             draw_small_button(
                                 &self.fonts,
                                 hdc,
@@ -4244,7 +4252,7 @@ impl MainWindowState {
                             );
                             for (i, seg) in parts.anchors.iter().enumerate() {
                                 let active = active_anchor == Some(i);
-                                let seg_hovered = settings_hover == Some((current_row, SettingSub::Anchor(i)));
+                                let seg_hovered = pointer_hover == Some((current_row, SettingSub::Anchor(i)));
                                 draw_segment_button(
                                     &self.fonts,
                                     hdc,
@@ -4257,7 +4265,7 @@ impl MainWindowState {
                                     colors,
                                 );
                             }
-                            let adjust_hovered = settings_hover == Some((current_row, SettingSub::Adjust));
+                            let adjust_hovered = pointer_hover == Some((current_row, SettingSub::Adjust));
                             unsafe {
                                 let _ = FillRect(
                                     hdc,
@@ -4311,7 +4319,7 @@ impl MainWindowState {
                                 right: control_rect.right,
                                 bottom: control_rect.bottom,
                             };
-                            let hovered = self.settings_hover == Some((current_row, SettingSub::None));
+                            let hovered = pointer_hover == Some((current_row, SettingSub::None));
                             draw_small_button(
                                 &self.fonts,
                                 hdc,
@@ -4331,8 +4339,8 @@ impl MainWindowState {
                             // its own half.
                             let gap = (4.0 * scale) as i32;
                             let (open_rect, copy_rect) = halve(&control_rect, gap);
-                            let hovered_open = self.settings_hover == Some((current_row, SettingSub::Open));
-                            let hovered_copy = self.settings_hover == Some((current_row, SettingSub::Copy));
+                            let hovered_open = pointer_hover == Some((current_row, SettingSub::Open));
+                            let hovered_copy = pointer_hover == Some((current_row, SettingSub::Copy));
                             let copied = self
                                 .logs_copied_at
                                 .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
@@ -4369,8 +4377,8 @@ impl MainWindowState {
                             // the cursor is over its own half.
                             let gap = (4.0 * scale) as i32;
                             let (open_rect, reload_rect) = halve(&control_rect, gap);
-                            let hovered_open = self.settings_hover == Some((current_row, SettingSub::OpenConfig));
-                            let hovered_reload = self.settings_hover == Some((current_row, SettingSub::ReloadConfig));
+                            let hovered_open = pointer_hover == Some((current_row, SettingSub::OpenConfig));
+                            let hovered_reload = pointer_hover == Some((current_row, SettingSub::ReloadConfig));
                             let opened = self
                                 .config_opened_at
                                 .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
@@ -4404,7 +4412,7 @@ impl MainWindowState {
                     // low-delta hover fill. The width follows the user's
                     // focus-border metric, clamped to a sane 1-3 px so a huge
                     // metric cannot swallow a 34 px row.
-                    if let Some((_, sub)) = settings_hover.filter(|(r, _)| *r == current_row) {
+                    if let Some((_, sub)) = keyboard_focus.filter(|(r, _)| *r == current_row) {
                         let focus_rect = setting_sub_rect(*id, sub, rect, scale).unwrap_or(*rect);
                         let width = crate::winutil::system_preferences().focus_border_px.clamp(1, 3) as i32;
                         for inset in 0..width {
@@ -4610,7 +4618,8 @@ impl MainWindowState {
     /// `target_cy` must be in client coordinates (already offset by the
     /// current scroll), matching `settings_focus_targets`; recentering uses
     /// the same delta math as manual keyboard navigation so focus never jumps
-    /// to a stale document position.
+    /// to a stale document position. Pointer hover is a separate state and is
+    /// left untouched.
     #[allow(clippy::too_many_arguments)]
     fn apply_settings_focus(
         &mut self,
@@ -4622,23 +4631,23 @@ impl MainWindowState {
         sub: SettingSub,
         target_cy: i32,
     ) {
-        let new_hover = Some((row_index, sub));
-        if new_hover != self.settings_hover {
-            let old = self.settings_hover;
-            self.settings_hover = new_hover;
-            self.invalidate_hover_rows(client_w, old, new_hover);
+        let new_focus = Some((row_index, sub));
+        if new_focus != self.settings_keyboard_focus {
+            let old = self.settings_keyboard_focus;
+            self.settings_keyboard_focus = new_focus;
+            self.invalidate_hover_rows(client_w, old, new_focus);
         }
         let row_h = (34.0 * scale) as i32;
         let new_scroll = settings_focus_scroll_y(self.settings_scroll_y, target_cy, client_h, row_h);
         if new_scroll != self.settings_scroll_y {
             self.set_settings_scroll(new_scroll, client_w, client_h);
         }
-        raise_settings_focus_event(hwnd, new_hover);
+        raise_settings_focus_event(hwnd, new_focus);
     }
 
     /// Moves the keyboard focus cursor onto `targets[idx]` and repaints the rows
-    /// that changed. The cursor reuses `settings_hover`, so the existing hover
-    /// highlight doubles as the focus ring — no separate paint path.
+    /// that changed. The focus cursor is independent of pointer hover and is
+    /// painted as the dedicated focus outline.
     fn focus_settings_target(&mut self, targets: &[SettingsFocus], idx: usize, client_w: i32) {
         let Some(t) = targets.get(idx).copied() else {
             return;
@@ -5032,7 +5041,7 @@ impl MainWindowState {
         }
     }
 
-    /// Invalidates only the settings rows that changed hover state
+    /// Invalidates only the settings rows whose hover or focus state changed
     /// (pixel-identical to repainting the whole pane: every other row is
     /// unchanged). The row rects come from the same layout the hover
     /// hit-testing and the paint use.
@@ -5057,6 +5066,16 @@ impl MainWindowState {
                 self.invalidate_rect(rect);
             }
         }
+    }
+
+    /// Clears both Settings interaction cursors when the pane is left: the
+    /// keyboard focus reset is explicit here, while pointer leave clears only
+    /// `settings_pointer_hover`.
+    fn clear_settings_pane_state(&mut self, client_w: i32) {
+        let old_focus = self.settings_keyboard_focus.take();
+        let old_hover = self.settings_pointer_hover.take();
+        self.invalidate_hover_rows(client_w, old_focus, None);
+        self.invalidate_hover_rows(client_w, old_hover, None);
     }
 
     fn show_window(&mut self) {
@@ -7881,6 +7900,12 @@ unsafe fn enter_settings_from_keyboard(hwnd: HWND, state: &mut MainWindowState, 
 
 #[allow(unsafe_op_in_unsafe_fn)]
 unsafe fn navigate_settings_from_keyboard(hwnd: HWND, state: &mut MainWindowState, key: VIRTUAL_KEY) {
+    let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+    navigate_settings_keyboard(hwnd, state, key, shift);
+}
+
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn navigate_settings_keyboard(hwnd: HWND, state: &mut MainWindowState, key: VIRTUAL_KEY, shift: bool) {
     let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
     let (client_w, _) = client_size(hwnd);
     let sidebar_w = (SIDEBAR_W * scale).round() as i32;
@@ -7889,9 +7914,8 @@ unsafe fn navigate_settings_from_keyboard(hwnd: HWND, state: &mut MainWindowStat
     if targets.is_empty() {
         return;
     }
-    let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
     let idx = state
-        .settings_hover
+        .settings_keyboard_focus
         .and_then(|(row, sub)| {
             targets
                 .iter()
@@ -7935,11 +7959,9 @@ unsafe fn navigate_settings_from_keyboard(hwnd: HWND, state: &mut MainWindowStat
 fn leave_settings_from_keyboard(hwnd: HWND, state: &mut MainWindowState, client_w: i32) {
     let leaving = crate::accessibility::settings_provider(hwnd);
     state.active_pane = Pane::Activity;
-    let old = state.settings_hover;
-    state.settings_hover = None;
+    state.clear_settings_pane_state(client_w);
     state.apply_pane();
     crate::accessibility::raise_settings_structure_changed(hwnd, leaving);
-    state.invalidate_hover_rows(client_w, old, None);
     state.invalidate();
 }
 
@@ -8019,9 +8041,7 @@ fn handle_sidebar_click(
             focus_first_settings_target(hwnd, state, sidebar_w, client_w, client_h, pad, scale);
         }
         if state.active_pane == Pane::Activity {
-            let old = state.settings_hover;
-            state.settings_hover = None;
-            state.invalidate_hover_rows(client_w, old, None);
+            state.clear_settings_pane_state(client_w);
         }
     }
     state.apply_pane();
@@ -8154,8 +8174,8 @@ unsafe fn handle_main_mouse_move(hwnd: HWND, state: &mut MainWindowState, lparam
 #[allow(unsafe_op_in_unsafe_fn)]
 unsafe fn update_settings_pointer_hover(hwnd: HWND, state: &mut MainWindowState, lparam: LPARAM) {
     if state.active_pane != Pane::Settings {
-        if let Some(old) = state.settings_hover {
-            state.settings_hover = None;
+        if let Some(old) = state.settings_pointer_hover {
+            state.settings_pointer_hover = None;
             let (client_w, _) = client_size(hwnd);
             state.invalidate_hover_rows(client_w, Some(old), None);
         }
@@ -8172,9 +8192,9 @@ unsafe fn update_settings_pointer_hover(hwnd: HWND, state: &mut MainWindowState,
     } else {
         state.settings_hover_at(x, y, sidebar_w, client_w, pad, scale)
     };
-    if hover != state.settings_hover {
-        let old = state.settings_hover;
-        state.settings_hover = hover;
+    if hover != state.settings_pointer_hover {
+        let old = state.settings_pointer_hover;
+        state.settings_pointer_hover = hover;
         state.invalidate_hover_rows(client_w, old, hover);
     }
     track_main_mouse_leave(hwnd);
@@ -8215,8 +8235,8 @@ unsafe fn track_main_mouse_leave(hwnd: HWND) {
 }
 
 fn handle_main_mouse_leave(state: &mut MainWindowState) {
-    if let Some(old) = state.settings_hover {
-        state.settings_hover = None;
+    if let Some(old) = state.settings_pointer_hover {
+        state.settings_pointer_hover = None;
         let (client_w, _) = client_size(state.hwnd);
         state.invalidate_hover_rows(client_w, Some(old), None);
     }
@@ -9017,7 +9037,7 @@ fn build_settings_ui_snapshot(hwnd: HWND) -> Arc<SettingsUiSnapshot> {
         let state = unsafe { &*state };
         SettingsUiSnapshot {
             children: settings_children_from(state, hwnd),
-            focus: state.settings_hover,
+            focus: state.settings_keyboard_focus,
         }
     };
     let snapshot = Arc::new(snapshot);
@@ -11133,19 +11153,23 @@ mod tests {
         // Already inside the visible band: motion must not move the scroll,
         // even though the document itself is scrolled.
         state.apply_settings_focus(HWND::default(), client_w, client_h, scale, 2, SettingSub::None, 280);
-        assert_eq!(state.settings_hover, Some((2, SettingSub::None)));
+        assert_eq!(state.settings_keyboard_focus, Some((2, SettingSub::None)));
+        assert_eq!(
+            state.settings_pointer_hover, None,
+            "keyboard focus must not impersonate pointer hover"
+        );
         assert_eq!(state.settings_scroll_y, 300);
 
         // Near the top edge: recenter by a delta from the current scroll,
         // never by assigning `target.cy - client_h / 2` directly.
         state.apply_settings_focus(HWND::default(), client_w, client_h, scale, 3, SettingSub::None, 8);
-        assert_eq!(state.settings_hover, Some((3, SettingSub::None)));
+        assert_eq!(state.settings_keyboard_focus, Some((3, SettingSub::None)));
         assert_eq!(state.settings_scroll_y, 8);
 
         // Near the bottom edge: recenter downward from the current scroll.
         state.settings_scroll_y = 300;
         state.apply_settings_focus(HWND::default(), client_w, client_h, scale, 4, SettingSub::None, 592);
-        assert_eq!(state.settings_hover, Some((4, SettingSub::None)));
+        assert_eq!(state.settings_keyboard_focus, Some((4, SettingSub::None)));
         assert_eq!(state.settings_scroll_y, 592);
     }
 
@@ -11171,7 +11195,7 @@ mod tests {
         assert!(scrolled_first.cy < 0, "setup must put the first control offscreen");
         focus_first_settings_target(HWND::default(), &mut state, sidebar_w, client_w, client_h, pad, scale);
         assert_eq!(
-            state.settings_hover,
+            state.settings_keyboard_focus,
             Some((scrolled_first.row_index, scrolled_first.sub))
         );
         assert_eq!(state.settings_scroll_y, 0);
@@ -11185,6 +11209,125 @@ mod tests {
             "focused first control must be on screen after entry, cy={}",
             focused.cy
         );
+    }
+
+    fn first_settings_row_rect(state: &MainWindowState, client_w: i32) -> (usize, RECT) {
+        let scale = 1.0f32;
+        let sidebar_w = (SIDEBAR_W * scale).round() as i32;
+        let pad = (PAD * scale) as i32;
+        state
+            .settings_items(sidebar_w, client_w, pad, scale, state.settings_scroll_y)
+            .items
+            .iter()
+            .find_map(|item| match item {
+                SettingsItem::Row { rect, .. } => Some((0, *rect)),
+                _ => None,
+            })
+            .expect("settings layout has rows")
+    }
+
+    #[test]
+    fn keyboard_focus_survives_pointer_hover_and_pointer_leave() {
+        let mut state = headless_main_window_state();
+        state.active_pane = Pane::Settings;
+        let client_w = 1000;
+        let client_h = 600;
+        let scale = 1.0f32;
+        let sidebar_w = (SIDEBAR_W * scale).round() as i32;
+
+        state.apply_settings_focus(HWND::default(), client_w, client_h, scale, 1, SettingSub::None, 100);
+        let keyboard_focus = state.settings_keyboard_focus;
+        assert_eq!(keyboard_focus, Some((1, SettingSub::None)));
+
+        // The headless window has a zero client width, so use its row bounds
+        // and a point to the right of the sidebar; the first row is a
+        // whole-row control and reports (row, None) for any x inside it.
+        let (_, row) = first_settings_row_rect(&state, 0);
+        let y = (row.top + row.bottom) / 2;
+        let x = sidebar_w + 120;
+        let lp = LPARAM(x as isize | (y as isize) << 16);
+        unsafe {
+            update_settings_pointer_hover(HWND::default(), &mut state, lp);
+        }
+        assert_eq!(
+            state.settings_pointer_hover,
+            Some((0, SettingSub::None)),
+            "pointer movement must update only pointer hover"
+        );
+        assert_eq!(
+            state.settings_keyboard_focus, keyboard_focus,
+            "pointer movement must not overwrite keyboard focus"
+        );
+
+        handle_main_mouse_leave(&mut state);
+        assert_eq!(state.settings_pointer_hover, None, "pointer leave clears pointer hover");
+        assert_eq!(
+            state.settings_keyboard_focus, keyboard_focus,
+            "pointer leave must preserve the keyboard focus cursor"
+        );
+    }
+
+    #[test]
+    fn pointer_hover_never_sets_keyboard_focus() {
+        let mut state = headless_main_window_state();
+        state.active_pane = Pane::Settings;
+        let scale = 1.0f32;
+        let sidebar_w = (SIDEBAR_W * scale).round() as i32;
+
+        let (row_index, row) = first_settings_row_rect(&state, 0);
+        let y = (row.top + row.bottom) / 2;
+        let x = sidebar_w + 120;
+        let lp = LPARAM(x as isize | (y as isize) << 16);
+        unsafe {
+            update_settings_pointer_hover(HWND::default(), &mut state, lp);
+        }
+        assert_eq!(state.settings_pointer_hover, Some((row_index, SettingSub::None)));
+        assert_eq!(
+            state.settings_keyboard_focus, None,
+            "pointer hover must never become keyboard focus or UIA HasKeyboardFocus"
+        );
+    }
+
+    #[test]
+    fn tab_advances_from_keyboard_focus_not_pointer_hover() {
+        let mut state = headless_main_window_state();
+        state.active_pane = Pane::Settings;
+        let scale = 1.0f32;
+        let sidebar_w = (SIDEBAR_W * scale).round() as i32;
+        let pad = (PAD * scale) as i32;
+        let targets = state.settings_focus_targets(sidebar_w, 0, pad, scale);
+        assert!(targets.len() >= 3, "settings needs multiple focus targets");
+        let pointer = targets[0];
+        let focused = targets[1];
+        let expected_next = targets[2];
+        state.settings_pointer_hover = Some((pointer.row_index, pointer.sub));
+        state.settings_keyboard_focus = Some((focused.row_index, focused.sub));
+
+        unsafe {
+            navigate_settings_keyboard(HWND::default(), &mut state, VK_TAB, false);
+        }
+        assert_eq!(
+            state.settings_keyboard_focus,
+            Some((expected_next.row_index, expected_next.sub)),
+            "Tab must advance from the keyboard focus cursor"
+        );
+        assert_eq!(
+            state.settings_pointer_hover,
+            Some((pointer.row_index, pointer.sub)),
+            "keyboard navigation must not rewrite pointer hover"
+        );
+    }
+
+    #[test]
+    fn leaving_settings_clears_keyboard_focus_explicitly() {
+        let mut state = headless_main_window_state();
+        state.active_pane = Pane::Settings;
+        state.settings_pointer_hover = Some((0, SettingSub::None));
+        state.settings_keyboard_focus = Some((1, SettingSub::None));
+        leave_settings_from_keyboard(HWND::default(), &mut state, 1000);
+        assert_eq!(state.active_pane, Pane::Activity);
+        assert_eq!(state.settings_keyboard_focus, None);
+        assert_eq!(state.settings_pointer_hover, None);
     }
 
     #[test]
