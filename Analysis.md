@@ -9,6 +9,7 @@
 - **Result:** **8 findings** — 0 Critical, 0 High, **3 Medium**, **5 Low**.
   - Section 1 (safe optimization, no behavior change): `GDI-001`, `CLOCK-001`, `MORPH-001`.
   - Section 2 (behavioral / architectural): `A11Y-001`, `POS-001`, `COPY-001`, `COPY-002`, `TOOLTIP-001`.
+- **Fix status:** All 8 findings implemented and verified headless on this branch; see Implementation & Verification Status below.
 
 No code was changed during the audit. GUI behavior (pill rendering, hover, positioner, tooltips, tray, Settings pane, history listbox, and audio/SMTC integration) was not launched or exercised because this environment is headless and repository rules forbid launching the app or helper processes. Code-trace findings are labeled **Reasoned but not executed**; baseline build/test gates that actually ran are labeled **Verified**.
 
@@ -26,6 +27,36 @@ All commands below were run in the audit environment against lockfile state; no 
 | `cargo tree -d` | Only the documented duplicate `syn` v2 / v3 pair | **Verified** |
 
 The environment did not write to the live `%APPDATA%\WinGlance` data directory during these gates. Runtime handle counts and live pill/window behavior were not measured headless (see Pass B5).
+
+## Implementation & Verification Status
+
+All eight user-approved findings were implemented as separate logical commits on `dev-fixes-2026-12-18` (base `dev` at `207fed9`). No public config schema, CLI surface, or unrelated behavior was changed beyond the approved findings.
+
+| Finding | Commit | Change summary |
+|---|---|---|
+| `GDI-001` | `9dd1588` (test-only follow-up `db63df1`) | `src/gdi.rs` reuses one thread-local compatible measurement DC for `string_width`; `SelectedObjectGuard` moved to `src/winutil.rs`, and its test-only restore probe is gated behind `cfg(test)`. Reuse/restore tests added. |
+| `CLOCK-001` | `d712eb6` | `src/overlay/frame_clock.rs` computes the next deadline with O(1) period arithmetic instead of an O(elapsed period) catch-up loop; zero/large-elapsed/stall tests added. |
+| `MORPH-001` | `190e33c` | `src/overlay/morph.rs` sanitizes non-finite/out-of-range progress and clamps both axes of symbol position, title band, size, and radius; `src/overlay/render.rs` sanitizes shape progress; edge-case tests added. |
+| `POS-001` | `bbbf27c` | `src/positioner.rs` instruction text uses the middle-dot escape and a regression test rejects the mojibake sequence. |
+| `TOOLTIP-001` | `8f09daf` | `src/main_window.rs` centralizes the idempotent tooltip hide transition; close-to-tray, pane switches, and hidden-window syncs clear hover state and deactivate the active tooltip. Test added. |
+| `A11Y-001` | `62265df` | `src/main_window.rs` splits Settings keyboard focus (`settings_keyboard_focus`) from pointer hover (`settings_pointer_hover`); UIA snapshot focus and keyboard navigation use keyboard focus, while pointer hover only drives highlighting. Focus/hover tests added. |
+| `COPY-002` | `790173f` | `src/main_window.rs` returns typed Copy logs failures, logs the detailed cause once, and maps each cause to a distinct truthful tray note; success feedback/timing preserved. Mapping and read/UTF-8 tests added. |
+| `COPY-001` | `48cd4d2` | `src/main_window.rs` moves bounded (`LIVE_LOG_CAP`) log reading, UTF-8 validation, and UTF-16 `HGLOBAL` preparation to a cancellable worker posted back via `WM_LOGS_COPY_RESULT_MSG`; request generations reject stale completions, the button shows `Copying…`, only clipboard ownership/hand-off stays on the UI thread, and stale timers re-arm for newer `Copied` feedback. Added typed `TooLarge`/`WorkerUnavailable` handling and tests. |
+
+### Final Verification
+
+| Gate | Result | Basis |
+|---|---|---|
+| `cargo fmt --all --check` | Clean (no diff) | **Verified** |
+| `cargo clippy --all-targets --locked -- -D warnings` | Clean, no warnings | **Verified** |
+| `cargo test -j4 --locked` | **723 passed, 0 failed** | **Verified** |
+| `cargo build --release --locked` | Succeeded in an alternate target directory (`--target-dir` under the allowed temp folder) | **Verified** (the default `target\release\WinGlance.exe` could not be removed due to access denied; the app was not stopped, relaunched, or launched by this verification) |
+| `cargo deny check` | `advisories ok, bans ok, licenses ok, sources ok` | **Verified** |
+| `cargo tree -d` | Only the documented duplicate `syn` v2 / v3 pair | **Verified** |
+
+### Runtime Verification Limits
+
+No application, helper process, GUI tooling, screenshot, or `create_exe.ps1` was launched (headless policy). Live behavior — including pill rendering, Settings hover/focus/UIA interaction, positioner instruction rendering, close-to-tray tooltip hiding, and Copy logs pending/success/failure clipboard flows — is **Unable to verify** live beyond the unit tests and static tracing above.
 
 ---
 
