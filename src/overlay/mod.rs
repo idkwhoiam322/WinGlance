@@ -12112,6 +12112,294 @@ mod tests {
     }
 
     #[test]
+    fn morph_symbol_pos_clamps_both_axes_and_sanitizes_non_finite_progress() {
+        let config = Config::default();
+        let scale = 1.25;
+        let inset = 8;
+        let compact_buf_w = (compact_size(&config).0 * scale).round() as i32 + 2 * inset;
+        let expanded_buf_w = (content_size(&config).0 * scale).round() as i32 + 2 * inset;
+        let compact = morph_symbol_pos(
+            &config,
+            inset,
+            compact_buf_w,
+            scale,
+            MorphProgress {
+                width: 0.0,
+                height: 0.0,
+            },
+        );
+        let expanded = morph_symbol_pos(
+            &config,
+            inset,
+            expanded_buf_w,
+            scale,
+            MorphProgress {
+                width: 1.0,
+                height: 1.0,
+            },
+        );
+
+        // Out-of-range progress clamps onto the layout endpoints on both axes.
+        let overshoot = morph_symbol_pos(
+            &config,
+            inset,
+            expanded_buf_w,
+            scale,
+            MorphProgress {
+                width: 1.2,
+                height: 1.2,
+            },
+        );
+        assert_eq!(overshoot, expanded, "overshoot must clamp onto the expanded slot");
+        let under = morph_symbol_pos(
+            &config,
+            inset,
+            compact_buf_w,
+            scale,
+            MorphProgress {
+                width: -0.3,
+                height: -0.3,
+            },
+        );
+        assert_eq!(under, compact, "below-compact must clamp onto the compact slot");
+
+        // The vertical axis is clamped independently, so a vertical overshoot
+        // cannot carry the symbol past the expanded row and an undershoot
+        // cannot pull it above the compact row.
+        let vertical_overshoot = morph_symbol_pos(
+            &config,
+            inset,
+            compact_buf_w,
+            scale,
+            MorphProgress {
+                width: 0.0,
+                height: 1.5,
+            },
+        );
+        assert_eq!(
+            vertical_overshoot.1, expanded.1,
+            "vertical overshoot clamps to the expanded row"
+        );
+        let vertical_under = morph_symbol_pos(
+            &config,
+            inset,
+            compact_buf_w,
+            scale,
+            MorphProgress {
+                width: 1.0,
+                height: -1.0,
+            },
+        );
+        assert_eq!(
+            vertical_under.1, compact.1,
+            "vertical undershoot clamps to the compact row"
+        );
+
+        // Non-finite progress resolves to the finite endpoint instead of
+        // producing NaN or saturating into an inverted slot.
+        let nan = morph_symbol_pos(
+            &config,
+            inset,
+            compact_buf_w,
+            scale,
+            MorphProgress {
+                width: f32::NAN,
+                height: f32::NAN,
+            },
+        );
+        assert_eq!(nan, compact, "NaN progress must resolve to the compact slot");
+        let pos_inf = morph_symbol_pos(
+            &config,
+            inset,
+            expanded_buf_w,
+            scale,
+            MorphProgress {
+                width: f32::INFINITY,
+                height: f32::INFINITY,
+            },
+        );
+        assert_eq!(pos_inf, expanded, "+inf progress must resolve to the expanded slot");
+        let neg_inf = morph_symbol_pos(
+            &config,
+            inset,
+            compact_buf_w,
+            scale,
+            MorphProgress {
+                width: f32::NEG_INFINITY,
+                height: f32::NEG_INFINITY,
+            },
+        );
+        assert_eq!(neg_inf, compact, "-inf progress must resolve to the compact slot");
+        let mixed = morph_symbol_pos(
+            &config,
+            inset,
+            compact_buf_w,
+            scale,
+            MorphProgress {
+                width: f32::INFINITY,
+                height: f32::NAN,
+            },
+        );
+        assert_eq!(mixed.1, compact.1, "each axis sanitizes independently");
+    }
+
+    #[test]
+    fn morph_title_band_sanitizes_non_finite_progress() {
+        let config = Config::default();
+        let inset = 0;
+        let scale = 1.0;
+        let width = (content_size(&config).0 * scale).round() as i32;
+        let art = (config.appearance.art_size as f32 * scale).round() as i32;
+        let compact = morph_title_band(
+            &config,
+            art,
+            inset,
+            width,
+            scale,
+            MorphProgress {
+                width: 0.0,
+                height: 0.0,
+            },
+        );
+        let expanded = morph_title_band(
+            &config,
+            art,
+            inset,
+            width,
+            scale,
+            MorphProgress {
+                width: 1.0,
+                height: 1.0,
+            },
+        );
+        let nan = morph_title_band(
+            &config,
+            art,
+            inset,
+            width,
+            scale,
+            MorphProgress {
+                width: f32::NAN,
+                height: f32::NAN,
+            },
+        );
+        assert_eq!(nan, compact, "NaN progress must clamp to the compact band");
+        let pos_inf = morph_title_band(
+            &config,
+            art,
+            inset,
+            width,
+            scale,
+            MorphProgress {
+                width: f32::INFINITY,
+                height: f32::INFINITY,
+            },
+        );
+        assert_eq!(pos_inf, expanded, "+inf progress must clamp to the expanded band");
+        let neg_inf = morph_title_band(
+            &config,
+            art,
+            inset,
+            width,
+            scale,
+            MorphProgress {
+                width: f32::NEG_INFINITY,
+                height: f32::NEG_INFINITY,
+            },
+        );
+        assert_eq!(neg_inf, compact, "-inf progress must clamp to the compact band");
+        let mixed = morph_title_band(
+            &config,
+            art,
+            inset,
+            width,
+            scale,
+            MorphProgress {
+                width: f32::INFINITY,
+                height: 0.0,
+            },
+        );
+        assert_eq!(mixed.left, expanded.left, "width axis clamps independently");
+        assert_eq!(mixed.top, compact.top, "height axis clamps independently");
+    }
+
+    #[test]
+    fn morph_size_and_radius_sanitize_non_finite_progress() {
+        let config = Config::default();
+        let content = MediaEvent::TrackChanged(TrackInfo {
+            source_app: "youtube-music".into(),
+            title: "A reasonably long title".into(),
+            ..TrackInfo::default()
+        });
+        let compact = morph_size(
+            &config,
+            &content,
+            MorphProgress {
+                width: 0.0,
+                height: 0.0,
+            },
+        );
+        let expanded = morph_size(
+            &config,
+            &content,
+            MorphProgress {
+                width: 1.0,
+                height: 1.0,
+            },
+        );
+        let nan = morph_size(
+            &config,
+            &content,
+            MorphProgress {
+                width: f32::NAN,
+                height: f32::NAN,
+            },
+        );
+        assert_eq!(nan, compact, "NaN progress must resolve to the compact size");
+        let pos_inf = morph_size(
+            &config,
+            &content,
+            MorphProgress {
+                width: f32::INFINITY,
+                height: f32::INFINITY,
+            },
+        );
+        assert_eq!(pos_inf, expanded, "+inf progress must resolve to the expanded size");
+        let mixed = morph_size(
+            &config,
+            &content,
+            MorphProgress {
+                width: f32::NEG_INFINITY,
+                height: f32::INFINITY,
+            },
+        );
+        assert_eq!(mixed.0, compact.0, "width axis sanitizes independently");
+        assert_eq!(mixed.1, expanded.1, "height axis sanitizes independently");
+        assert_eq!(
+            morph_radius(
+                10.0,
+                20.0,
+                MorphProgress {
+                    width: f32::NAN,
+                    height: 0.5,
+                }
+            ),
+            10.0
+        );
+        assert_eq!(
+            morph_radius(
+                10.0,
+                20.0,
+                MorphProgress {
+                    width: f32::INFINITY,
+                    height: 0.0,
+                }
+            ),
+            20.0
+        );
+    }
+
+    #[test]
     fn art_edge_gate_stays_full_while_the_tile_fits_and_fades_with_the_cut() {
         // The morph art must render at full opacity the moment it fits the
         // current body (no fade while the body finishes growing), and fade

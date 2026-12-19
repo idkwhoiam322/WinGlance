@@ -832,6 +832,7 @@ pub(super) fn draw_pixels(
         let configured = (state.config.appearance.art_size as f32 * scale).round() as i32;
         let (tile, content_alpha) = match (content, morph) {
             (MediaEvent::TrackChanged(_), Some(progress)) => {
+                let progress = progress.sanitized();
                 let shape = progress.width.min(progress.height);
                 let tile = morph_art_tile(&state.config, content_size, inset as i32, pill_h as i32, scale, shape);
                 // The tile grows with the body and stays inside it, so it
@@ -852,6 +853,7 @@ pub(super) fn draw_pixels(
                 // that produced the state change, so a pause/play pill still
                 // shows the right cover. The art size is clamped to the pill
                 // body: the state-pill layout reserves no extra rows.
+                let progress = progress.sanitized();
                 let shape = progress.width.min(progress.height);
                 let tile = morph_art_tile(&state.config, content_size, inset as i32, pill_h as i32, scale, shape);
                 let max_h = (pill_h as i32 - 2 * padding).max(1);
@@ -2814,6 +2816,7 @@ pub(super) fn draw_morph_content(
     body_bottom: i32,
     rest_body_bottom: i32,
 ) {
+    let progress = progress.sanitized();
     let shape = progress.width.min(progress.height);
     let inset = state.aura_inset;
     let appearance = &state.config.appearance;

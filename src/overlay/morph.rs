@@ -19,6 +19,24 @@ pub(super) struct MorphProgress {
     pub(super) height: f32,
 }
 
+/// Clamps one axis's morph progress into `[0, 1]`; non-finite input maps to a
+/// finite endpoint (`NaN` and `-inf` to 0, `+inf` to 1) so geometry can never
+/// invert or carry a non-finite value into pixel rounding.
+pub(super) fn clamp_progress(value: f32) -> f32 {
+    if value.is_nan() { 0.0 } else { value.clamp(0.0, 1.0) }
+}
+
+impl MorphProgress {
+    /// Both axes clamped into `[0, 1]` with non-finite values given their
+    /// finite endpoint, applied at each geometry and opacity boundary.
+    pub(super) fn sanitized(self) -> Self {
+        Self {
+            width: clamp_progress(self.width),
+            height: clamp_progress(self.height),
+        }
+    }
+}
+
 /// Which way the in-place hover morph is going.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum MorphDirection {
@@ -285,10 +303,11 @@ pub(super) fn hover_engaged(cursor_over: bool, left_at: Option<Instant>, now: In
 /// eased spring can never overshoot past either endpoint (and so a reversal
 /// continues from exactly the size it reversed at).
 pub(super) fn morph_size(config: &Config, content: &MediaEvent, progress: MorphProgress) -> (f32, f32) {
+    let progress = progress.sanitized();
     let (compact_w, compact_h) = content_size_of(config, content, true);
     let (expanded_w, expanded_h) = content_size_of(config, content, false);
-    let width = compact_w + (expanded_w - compact_w) * progress.width.clamp(0.0, 1.0);
-    let height = compact_h + (expanded_h - compact_h) * progress.height.clamp(0.0, 1.0);
+    let width = compact_w + (expanded_w - compact_w) * progress.width;
+    let height = compact_h + (expanded_h - compact_h) * progress.height;
     (
         width.clamp(compact_w.min(expanded_w), compact_w.max(expanded_w)),
         height.clamp(compact_h.min(expanded_h), compact_h.max(expanded_h)),
@@ -300,7 +319,7 @@ pub(super) fn morph_size(config: &Config, content: &MediaEvent, progress: MorphP
 /// follows the silhouette the eye is tracking. Clamped between both
 /// endpoints, so the eased spring's overshoot never over-rounds the corners.
 pub(super) fn morph_radius(compact_radius: f32, expanded_radius: f32, progress: MorphProgress) -> f32 {
-    let p = progress.width.clamp(0.0, 1.0);
+    let p = clamp_progress(progress.width);
     compact_radius + (expanded_radius - compact_radius) * p
 }
 
@@ -652,8 +671,9 @@ pub(super) fn morph_title_band(
     // the layout band, or the text visibly runs beyond its final edges and
     // comes back; the clamp pins each axis inside Compact..Expanded so the
     // travel reads as one clean move.
-    let width_t = progress.width.clamp(0.0, 1.0);
-    let height_t = progress.height.clamp(0.0, 1.0);
+    let progress = progress.sanitized();
+    let width_t = progress.width;
+    let height_t = progress.height;
     RECT {
         left: lerp_edge(compact.left, expanded.left, width_t),
         top: lerp_edge(compact.top, expanded.top, height_t),
@@ -690,6 +710,7 @@ pub(super) fn morph_symbol_pos(
     scale: f32,
     progress: MorphProgress,
 ) -> (i32, i32, f32) {
+    let progress = progress.sanitized();
     let appearance = &config.appearance;
     let compact_padding = (appearance.padding * scale).round() as i32;
     let expanded_padding = (appearance.padding * scale) as i32;
@@ -711,8 +732,8 @@ pub(super) fn morph_symbol_pos(
     // coordinates (0 or ±1 px from independent rounding); it fades out as
     // the body reaches full width.
     let compact_offset = (compact_right - (compact_w + inset - compact_padding)) as f32;
-    let offset = (compact_offset * (1.0 - progress.width).clamp(0.0, 1.0)).round() as i32;
-    let padding = lerp_edge(compact_padding, expanded_padding, progress.width.clamp(0.0, 1.0));
+    let offset = (compact_offset * (1.0 - progress.width)).round() as i32;
+    let padding = lerp_edge(compact_padding, expanded_padding, progress.width);
     (
         width - inset - padding + offset,
         lerp_edge(compact_y, expanded_y, progress.height),
