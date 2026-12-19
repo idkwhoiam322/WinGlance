@@ -34,7 +34,7 @@ const CLOSE_BTN_H: i32 = 28;
 const DEFAULT_MARGIN: f32 = 8.0;
 const ACCESSIBLE_INSTRUCTIONS: &str =
     "Place WinGlance. Drag or use arrow keys; hold Shift for 10-pixel moves; Enter saves; Escape cancels.";
-const PAINT_INSTRUCTIONS: &str = "Drag / arrows Â· Enter saves Â· Esc cancels";
+const PAINT_INSTRUCTIONS: &str = "Drag / arrows \u{00B7} Enter saves \u{00B7} Esc cancels";
 /// Logical width of the close-button cross pen, scaled by the window's DPI so
 /// the drawn lines keep the same visual weight on any display.
 const PEN_W: f32 = 2.0;
@@ -656,9 +656,23 @@ fn to_logical(phys: i32, target_scale: f32) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{PositionerKeyAction, nudge_clamped_position, positioner_key_action, to_logical};
+    use super::{PAINT_INSTRUCTIONS, PositionerKeyAction, nudge_clamped_position, positioner_key_action, to_logical};
     use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP};
+
+    #[test]
+    fn paint_instructions_use_middle_dots_without_mojibake() {
+        assert_eq!(
+            PAINT_INSTRUCTIONS, "Drag / arrows \u{00B7} Enter saves \u{00B7} Esc cancels",
+            "painted copy must use a real middle dot separator"
+        );
+        assert!(PAINT_INSTRUCTIONS.contains('\u{00B7}'), "the separator must be U+00B7");
+        assert!(
+            !PAINT_INSTRUCTIONS.contains('\u{00C2}'),
+            "the text must not contain the UTF-8 mojibake sequence for a misdecoded middle dot"
+        );
+        assert!(!PAINT_INSTRUCTIONS.contains('Â'), "no mojibake lead character");
+    }
 
     #[test]
     fn keyboard_actions_cover_fine_coarse_commit_and_cancel() {
