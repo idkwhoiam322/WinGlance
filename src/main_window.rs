@@ -1960,7 +1960,10 @@ impl MainWindowState {
     /// tooltip) to match the active pane. Called on pane switches and on
     /// window show/hide — not from WM_PAINT, which would call ShowWindow on
     /// every repaint.
-    fn apply_pane(&self) {
+    fn apply_pane(&mut self) {
+        if self.active_pane != Pane::Activity {
+            self.hide_track_tooltip_transition();
+        }
         unsafe {
             let _ = ShowWindow(
                 self.listbox,
@@ -1996,7 +1999,7 @@ impl MainWindowState {
     /// handling, which proved unreliable across every registration scheme.
     fn sync_tooltips(&mut self) {
         if !unsafe { IsWindowVisible(self.hwnd).as_bool() } || self.active_pane != Pane::Activity {
-            self.hide_track_tooltip();
+            self.hide_track_tooltip_transition();
             return;
         }
         if self.tooltip_ctrl.0.is_null() || self.listbox.0.is_null() {
@@ -2047,9 +2050,7 @@ impl MainWindowState {
                 in_main.x >= 0 && in_main.x < main_client.right && in_main.y >= 0 && in_main.y < main_client.bottom;
             let foreground_ours = GetForegroundWindow() == self.hwnd;
             if !same_thread && !(foreground_ours && geometrically_inside) {
-                self.tooltip_hover = None;
-                self.tooltip_hover_since = None;
-                self.hide_track_tooltip();
+                self.hide_track_tooltip_transition();
                 return;
             }
             let mut in_listbox = point;
@@ -2148,9 +2149,7 @@ impl MainWindowState {
                     }
                 }
                 _ => {
-                    self.tooltip_hover = None;
-                    self.tooltip_hover_since = None;
-                    self.hide_track_tooltip();
+                    self.hide_track_tooltip_transition();
                 }
             }
         }
@@ -2253,17 +2252,17 @@ impl MainWindowState {
             let _ = send_message(self.tooltip_ctrl, TTM_TRACKPOSITION, WPARAM(0), LPARAM(packed));
         }
     }
-    /// Hides the track tooltip if it is up.
-    fn hide_track_tooltip(&mut self) {
-        if !self.tooltip_shown || self.tooltip_ctrl.0.is_null() {
+    /// Sends the deactivation message that hides an active track tooltip.
+    /// No-op when the control was never created.
+    fn deactivate_track_tooltip_control(tooltip_ctrl: HWND, hwnd: HWND) {
+        if tooltip_ctrl.0.is_null() {
             return;
         }
-        self.tooltip_shown = false;
         unsafe {
             let mut tool = ToolInfo {
                 cb_size: TOOLINFO_CB_SIZE_V2,
                 u_flags: TRACK_TOOL_FLAGS,
-                hwnd: self.hwnd,
+                hwnd,
                 u_id: NOW_PLAYING_TOOL_ID,
                 rect: RECT::default(),
                 hinst: HINSTANCE::default(),
@@ -2272,12 +2271,45 @@ impl MainWindowState {
                 lp_reserved: std::ptr::null_mut(),
             };
             let _ = send_message(
-                self.tooltip_ctrl,
+                tooltip_ctrl,
                 TTM_TRACKACTIVATE,
                 WPARAM(0),
                 LPARAM(&mut tool as *mut _ as isize),
             );
         }
+    }
+
+    /// Marks a shown tooltip hidden and runs `deactivate` exactly once;
+    /// already-hidden state is a no-op. Returns whether deactivation ran.
+    fn hide_shown_tooltip(&mut self, deactivate: impl FnOnce()) -> bool {
+        if !self.tooltip_shown {
+            return false;
+        }
+        self.tooltip_shown = false;
+        deactivate();
+        true
+    }
+
+    /// Hides the track tooltip if it is up.
+    fn hide_track_tooltip(&mut self) -> bool {
+        let (tooltip_ctrl, hwnd) = (self.tooltip_ctrl, self.hwnd);
+        self.hide_shown_tooltip(|| Self::deactivate_track_tooltip_control(tooltip_ctrl, hwnd))
+    }
+
+    /// Clears the pointer hover state and hides any active track tooltip.
+    /// The single transition for every window-hide and pane-leave path;
+    /// calling it again while already hidden deactivates nothing.
+    fn hide_track_tooltip_transition(&mut self) -> bool {
+        let (tooltip_ctrl, hwnd) = (self.tooltip_ctrl, self.hwnd);
+        self.hide_track_tooltip_transition_with(|| Self::deactivate_track_tooltip_control(tooltip_ctrl, hwnd))
+    }
+
+    /// Testable core of the hide transition: clears hover tracking and runs
+    /// `deactivate` once only when the tooltip was shown.
+    fn hide_track_tooltip_transition_with(&mut self, deactivate: impl FnOnce()) -> bool {
+        self.tooltip_hover = None;
+        self.tooltip_hover_since = None;
+        self.hide_shown_tooltip(deactivate)
     }
 
     /// Where the listbox should rest after a history row has been inserted at
@@ -4691,11 +4723,15 @@ impl MainWindowState {
         }
     }
 
-    fn on_close(&self) {
+    fn on_close(&mut self) {
         unsafe {
             if self.cfg().behavior.close_to_tray {
                 debug!("window close requested; hiding to the tray");
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
+                // The tooltip timer is killed below, so the periodic sync no
+                // longer gets a chance to notice the hidden window. Run the
+                // hide transition now so an active tooltip cannot outlive it.
+                self.hide_track_tooltip_transition();
                 // The tooltip sync timer only runs while the window is
                 // visible; stop it so a tray-hidden window stops waking the
                 // UI thread once a second.
@@ -11048,6 +11084,42 @@ mod tests {
             },
             Arc::new(Mutex::new(ControlMailbox::default())),
         )
+    }
+
+    #[test]
+    fn tooltip_hide_transition_clears_state_and_deactivates_once() {
+        let mut state = headless_main_window_state();
+        state.tooltip_hover = Some((2, 1));
+        state.tooltip_hover_since = Some(Instant::now());
+        state.tooltip_shown = true;
+        let mut deactivations = 0;
+        assert!(
+            state.hide_track_tooltip_transition_with(|| deactivations += 1),
+            "a shown tooltip must be deactivated"
+        );
+        assert!(!state.tooltip_shown, "the transition must mark the tooltip hidden");
+        assert_eq!(state.tooltip_hover, None, "hover cell must be cleared");
+        assert!(state.tooltip_hover_since.is_none(), "hover timestamp must be cleared");
+        assert_eq!(deactivations, 1, "the control is deactivated exactly once");
+
+        // A second transition while already hidden must neither deactivate
+        // again nor resurrect stale state.
+        assert!(
+            !state.hide_track_tooltip_transition_with(|| deactivations += 1),
+            "already-hidden tooltip must not deactivate again"
+        );
+        assert!(!state.tooltip_shown);
+        assert_eq!(deactivations, 1);
+        assert_eq!(state.tooltip_hover, None);
+        assert!(state.tooltip_hover_since.is_none());
+
+        // The production entry point is safe with no tooltip control created.
+        state.tooltip_shown = true;
+        state.tooltip_hover = Some((0, 0));
+        assert!(state.hide_track_tooltip_transition());
+        assert!(!state.tooltip_shown);
+        assert_eq!(state.tooltip_hover, None);
+        assert!(!state.hide_track_tooltip_transition());
     }
 
     #[test]
