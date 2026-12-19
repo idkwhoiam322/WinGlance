@@ -144,6 +144,29 @@ fn create_timer() -> Option<HANDLE> {
     }
 }
 
+/// Returns the first deadline in the arithmetic progression
+/// `previous + k * period` (k >= 1) that is strictly after `now`. A normal
+/// tick returns `previous + period`; after a long sleep or stall, whole
+/// missed periods are skipped in O(1) instead of looping once per missed
+/// period, while preserving the phase of the schedule.
+fn next_deadline(previous: Instant, now: Instant, period: Duration) -> Instant {
+    let period = period.max(MIN_PERIOD);
+    // Normal cadence: the next period is already in the future.
+    if let Some(candidate) = previous.checked_add(period)
+        && candidate > now
+    {
+        return candidate;
+    }
+    // `previous + period <= now`: `elapsed % period` is the distance past the
+    // last missed deadline, so the remaining wait to the next one is
+    // `period - remainder`, in `(0, period]`.
+    let period_ns = period.as_nanos().max(1);
+    let elapsed_ns = now.saturating_duration_since(previous).as_nanos();
+    let wait_ns = period_ns - elapsed_ns % period_ns;
+    let wait = Duration::new((wait_ns / 1_000_000_000) as u64, (wait_ns % 1_000_000_000) as u32);
+    now.checked_add(wait).unwrap_or(now)
+}
+
 /// The timer thread: wait for the next absolute deadline, post one tick, and
 /// skip any deadlines the UI thread or the OS missed rather than bursting a
 /// backlog (the animation is time-based and catches up on its own).
@@ -174,13 +197,9 @@ fn run(hwnd_raw: isize, stop_raw: isize, timer_raw: isize, period: Duration) {
         unsafe {
             let _ = post_message(hwnd, TIMER_ANIMATION_MSG, WPARAM(0), LPARAM(0));
         }
-        next += period;
         // Sleep/resume or a modal loop can stall the UI thread past whole
         // periods; missing those deadlines is expected, not an error.
-        let now = Instant::now();
-        while next <= now {
-            next += period;
-        }
+        next = next_deadline(next, Instant::now(), period);
     }
     unsafe {
         let _ = CloseHandle(timer);
@@ -238,5 +257,64 @@ mod tests {
         // A real display-rate change must.
         assert!(period_change_is_significant(sixty, period_at(30)));
         assert!(period_change_is_significant(sixty, period_at(144)));
+    }
+
+    #[test]
+    fn next_deadline_advances_one_period_while_on_cadence() {
+        let base = Instant::now();
+        let period = Duration::from_millis(16);
+        // A fresh deadline at `previous + period` is strictly after `now`.
+        assert_eq!(next_deadline(base, base, period), base + period);
+        assert_eq!(
+            next_deadline(base, base + period - Duration::from_millis(1), period),
+            base + period
+        );
+        // Landing exactly on a deadline still advances to the next one: the
+        // wait loop must never re-arm an expired deadline.
+        assert_eq!(next_deadline(base, base + period, period), base + period * 2);
+        assert_eq!(next_deadline(base, base + period / 2, period), base + period);
+    }
+
+    #[test]
+    fn next_deadline_skips_a_ten_period_stall_in_one_step() {
+        let base = Instant::now();
+        let period = Duration::from_millis(16);
+        // Ten complete periods and a half elapsed: the next deadline is the
+        // eleventh period after the previous one, not a burst of ten ticks.
+        let now = base + period * 10 + period / 2;
+        assert_eq!(next_deadline(base, now, period), base + period * 11);
+        // Dwell past the phase; the original cadence is preserved exactly.
+        let now = base + period * 10;
+        assert_eq!(next_deadline(base, now, period), base + period * 11);
+    }
+
+    #[test]
+    fn next_deadline_handles_a_very_large_elapsed_duration() {
+        let base = Instant::now();
+        let period = Duration::from_millis(16);
+        let elapsed = Duration::from_secs(100 * 365 * 24 * 60 * 60);
+        let now = base.checked_add(elapsed).expect("100 years must fit in Instant");
+        let next = next_deadline(base, now, period);
+        assert!(next > now, "the advanced deadline must be strictly after now");
+        let wait = next.duration_since(now);
+        assert!(
+            !wait.is_zero() && wait <= period,
+            "wait must stay within one period, got {wait:?}"
+        );
+        assert_eq!(
+            next.duration_since(base).as_nanos() % period.as_nanos(),
+            0,
+            "the deadline must stay on the original period grid"
+        );
+    }
+
+    #[test]
+    fn next_deadline_guards_a_zero_period() {
+        let base = Instant::now();
+        let now = base + Duration::from_millis(5);
+        let next = next_deadline(base, now, Duration::ZERO);
+        assert!(next > now, "a zero period must still advance strictly past now");
+        let wait = next.duration_since(now);
+        assert!(!wait.is_zero() && wait <= MIN_PERIOD);
     }
 }
