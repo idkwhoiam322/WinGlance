@@ -1,9 +1,9 @@
-use crate::winapi::create_file;
+use crate::winapi::{create_file, select_object};
 use log::{debug, error, warn};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, GetSysColor, HBRUSH, HGDIOBJ};
+use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, GetSysColor, HBRUSH, HDC, HGDIOBJ};
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::Shell::DefSubclassProc;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -1007,6 +1007,50 @@ impl Drop for DcGuard {
                 let _ = windows::Win32::Graphics::Gdi::DeleteDC(self.0);
             }
         }
+    }
+}
+
+/// RAII restore of a previously-selected GDI object into its DC. Restores in
+/// `Drop` (or on an explicit `restore`), so a font selection can never stay
+/// current in a long-lived scratch DC across frames: the next frame's
+/// `SelectObject` would read that font as its `old_font`, and if a DPI swap
+/// has deleted it in the meantime, the restore would hand the DC a dangling
+/// handle. Callers that hand the DC to code which may replace it
+/// (`text_scratch_for` drops the scratch on growth) call `restore` first:
+/// afterwards the Drop is a no-op, because restoring against a replaced DC
+/// would select into the wrong object.
+pub(crate) struct SelectedObjectGuard {
+    hdc: HDC,
+    previous: HGDIOBJ,
+    restored: bool,
+}
+
+impl SelectedObjectGuard {
+    pub(crate) fn new(hdc: HDC, previous: HGDIOBJ) -> Self {
+        Self {
+            hdc,
+            previous,
+            restored: false,
+        }
+    }
+
+    pub(crate) fn restore(&mut self) {
+        if !self.restored {
+            unsafe {
+                let _ = select_object(self.hdc, self.previous);
+            }
+            self.restored = true;
+        }
+    }
+
+    pub(crate) fn is_restored(&self) -> bool {
+        self.restored
+    }
+}
+
+impl Drop for SelectedObjectGuard {
+    fn drop(&mut self) {
+        self.restore();
     }
 }
 

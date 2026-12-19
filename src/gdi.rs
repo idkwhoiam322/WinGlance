@@ -1,5 +1,5 @@
 use crate::winapi::{create_font, delete_object, select_object};
-use crate::winutil::wide;
+use crate::winutil::{DcGuard, SelectedObjectGuard, wide};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use windows::Win32::Foundation::{COLORREF, RECT, SIZE};
@@ -153,6 +153,7 @@ pub(crate) fn draw_string(
         text.clear();
         text.extend(value.encode_utf16());
         let old_font = unsafe { select_object(hdc, font) };
+        let _font_guard = SelectedObjectGuard::new(hdc, old_font);
         let color = COLORREF(color[0] as u32 | (color[1] as u32) << 8 | (color[2] as u32) << 16);
         unsafe {
             SetTextColor(hdc, color);
@@ -162,14 +163,31 @@ pub(crate) fn draw_string(
                 flags |= DT_CENTER;
             }
             let _ = DrawTextW(hdc, &mut text, rect, flags);
-            select_object(hdc, old_font);
         }
     });
 }
 
+/// Measures `text` (UTF-16) with `font` selected into `hdc` and restores the
+/// DC's previous selection on every return.
+fn measure_text_width(hdc: HDC, font: HFONT, text: &[u16]) -> i32 {
+    let _font_guard = SelectedObjectGuard::new(hdc, unsafe { select_object(hdc, font) });
+    let mut size = SIZE::default();
+    let ok = unsafe { GetTextExtentPoint32W(hdc, text, &mut size).as_bool() };
+    if ok { size.cx.max(0) } else { 0 }
+}
+
+thread_local! {
+    static MEASURE_UTF16: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
+    /// Reused compatible DC for measurements on this thread; owned by the
+    /// guard so it is deleted when the thread exits.
+    static MEASURE_DC: RefCell<Option<DcGuard>> = const { RefCell::new(None) };
+}
+
 /// Pixel width of `value` on one line in the same font `draw_string` uses.
 /// Pure measurement for owner-drawn menus; returns 0 for empty or failed
-/// font/DC creation so callers treat it as no text.
+/// font/DC creation so callers treat it as no text. The compatible DC is
+/// created once per measuring thread and reused across calls rather than
+/// created and deleted on every measurement.
 pub(crate) fn string_width(fonts: &FontProvider, value: &str, height: i32, bold: bool) -> i32 {
     if value.is_empty() {
         return 0;
@@ -178,25 +196,65 @@ pub(crate) fn string_width(fonts: &FontProvider, value: &str, height: i32, bold:
     if font.0.is_null() {
         return 0;
     }
-    thread_local! {
-        static MEASURE_UTF16: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
-    }
     MEASURE_UTF16.with(|cell| {
         let mut text = cell.borrow_mut();
         text.clear();
         text.extend(value.encode_utf16());
-        unsafe {
-            let hdc = CreateCompatibleDC(None);
-            if hdc.0.is_null() {
-                0
-            } else {
-                let _dc = crate::winutil::DcGuard(hdc);
-                let old_font = select_object(hdc, font);
-                let mut size = SIZE::default();
-                let ok = GetTextExtentPoint32W(hdc, &text, &mut size).as_bool();
-                select_object(hdc, old_font);
-                if ok { size.cx.max(0) } else { 0 }
+        MEASURE_DC.with(|cell| {
+            let mut cached = cell.borrow_mut();
+            if cached.is_none() {
+                let hdc = unsafe { CreateCompatibleDC(None) };
+                if hdc.is_invalid() {
+                    return 0;
+                }
+                *cached = Some(DcGuard(hdc));
             }
-        }
+            let hdc = match cached.as_ref() {
+                Some(dc) => dc.0,
+                None => return 0,
+            };
+            measure_text_width(hdc, font, text.as_slice())
+        })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_measurements_reuse_one_dc_and_return_identical_widths() {
+        let fonts = FontProvider::new(96);
+        let first = string_width(&fonts, "WinGlance measurement", 14, false);
+        assert!(first > 0, "a valid measurement must produce a positive width");
+        let dc_after_first = MEASURE_DC.with(|cell| cell.borrow().as_ref().map(|dc| dc.0.0));
+        assert!(dc_after_first.is_some(), "the measurement DC must be cached");
+
+        let second = string_width(&fonts, "WinGlance measurement", 14, false);
+        assert_eq!(second, first, "repeated measurements must match");
+        assert_eq!(
+            MEASURE_DC.with(|cell| cell.borrow().as_ref().map(|dc| dc.0.0)),
+            dc_after_first,
+            "the cached measurement DC must be reused"
+        );
+        assert_eq!(string_width(&fonts, "", 14, false), 0);
+        assert_eq!(string_width(&fonts, "WinGlance measurement", 14, false), first);
+    }
+
+    #[test]
+    fn measurement_restores_the_previous_selection_on_the_dc() {
+        let fonts = FontProvider::new(96);
+        let (sentinel, _) = fonts.font_for(20, true);
+        let (measure_font, _) = fonts.font_for(14, false);
+        let hdc = unsafe { CreateCompatibleDC(None) };
+        assert!(!hdc.is_invalid());
+        let _dc = DcGuard(hdc);
+        let previous = unsafe { select_object(hdc, sentinel) };
+        let text: Vec<u16> = "Measure me".encode_utf16().collect();
+        assert!(measure_text_width(hdc, measure_font, &text) > 0);
+        // Selecting the restore target returns whatever is selected right now;
+        // the helper must have left the sentinel font selected.
+        let still_selected = unsafe { select_object(hdc, previous) };
+        assert_eq!(still_selected.0, sentinel.0);
+    }
 }

@@ -13,6 +13,7 @@ use crate::config::{AppearanceConfig, Config};
 use crate::events::{MediaEvent, PlaybackState, PlaybackType, TrackInfo};
 use crate::palette::Palette;
 use crate::winapi::{select_object, set_window_pos};
+use crate::winutil::SelectedObjectGuard;
 use anyhow::{Context, Result};
 use log::debug;
 use std::ffi::c_void;
@@ -22,7 +23,7 @@ use windows::Win32::Foundation::{COLORREF, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
     BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, COLOR_HIGHLIGHT, COLOR_WINDOWTEXT, CreateCompatibleDC, DIB_RGB_COLORS,
     DT_CALCRECT, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DrawTextW, ETO_CLIPPED,
-    ExtTextOutW, GdiFlush, GetSysColor, HBITMAP, HDC, HFONT, HGDIOBJ, SetBkMode, SetTextColor, TRANSPARENT,
+    ExtTextOutW, GdiFlush, GetSysColor, HBITMAP, HDC, HFONT, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, ULW_ALPHA,
@@ -3616,46 +3617,6 @@ pub(super) fn composite_glyphs(
     }
 }
 
-/// RAII restore of a previously-selected GDI object into its DC. Restores in
-/// `Drop` (or on an explicit `restore`), so a font selection can never stay
-/// current in a long-lived scratch DC across frames: the next
-/// frame's `SelectObject` would read that font as its `old_font`, and if a
-/// DPI swap has deleted it in the meantime, the restore would hand the DC a
-/// dangling handle. Callers that hand the DC to code which may replace it
-/// (`text_scratch_for` drops the scratch on growth) call `restore` first:
-/// afterwards the Drop is a no-op, because restoring against a replaced DC
-/// would select into the wrong object.
-struct SelectedObjectGuard {
-    hdc: HDC,
-    previous: HGDIOBJ,
-    restored: bool,
-}
-
-impl SelectedObjectGuard {
-    fn new(hdc: HDC, previous: HGDIOBJ) -> Self {
-        Self {
-            hdc,
-            previous,
-            restored: false,
-        }
-    }
-
-    fn restore(&mut self) {
-        if !self.restored {
-            unsafe {
-                let _ = select_object(self.hdc, self.previous);
-            }
-            self.restored = true;
-        }
-    }
-}
-
-impl Drop for SelectedObjectGuard {
-    fn drop(&mut self) {
-        self.restore();
-    }
-}
-
 /// The `[start, end)` column span a pill-body row can fill with coverage
 /// exactly 1.0 without per-pixel classification: the same predicate
 /// `round_rect_coverage_fast` applies per pixel (radius clamped to the half
@@ -4934,7 +4895,7 @@ mod tests {
             let mut guard = SelectedObjectGuard::new(hdc, old_font);
             guard.restore();
             assert!(
-                guard.restored,
+                guard.is_restored(),
                 "the overflow branch must restore before the strip rebuild"
             );
             // The strip rebuild needs a text_w-wide scratch, which grows the
